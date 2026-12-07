@@ -52,7 +52,7 @@ checkpoint. [AIPerf](https://github.com/ai-dynamo/aiperf) measured the throughpu
 
 **With DSpark speculative decoding.** Ergo's drafter
 [`Amazon-FMR/Ergo-dspark`](https://huggingface.co/Amazon-FMR/Ergo-dspark) also runs in Ora's image. With DSpark in
-both images (8 draft tokens), a pre-release build of Ora's image with the same kernels gave 1.16 to 1.17× the
+both images (8 draft tokens), Ora's image gave 1.16 to 1.17× the
 prefill and 1.07 to 1.09× the decode throughput of Amazon's image. The drafter's acceptance rate was the same in
 both: 29.0 % and 28.9 % of the draft tokens on synthetic prompts.
 
