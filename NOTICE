@@ -1,0 +1,61 @@
+ergo-nvfp4
+Copyright 2026 Ora Computing
+
+This repository is licensed under the Apache License, Version 2.0 (see LICENSE),
+except patches/deepgemm-ergo-nvfp4.patch, which is licensed under the MIT License
+of the software it modifies (below).
+
+patches/deepgemm-ergo-nvfp4.patch
+  Modifies DeepGEMM (https://github.com/vllm-project/DeepGEMM) at commit
+  e9ba7349966c8fb96d89a2d3475d36d7b62feb7c. Changes by Ora Computing: relu2 for the
+  routed experts, MXFP8 or BF16 shared experts with relu2, and the RMS norm of every
+  expert output in nvfp4_mega_moe. Modified files:
+    AI/nvfp4-mega-moe.md
+    csrc/apis/nvfp4_mega_moe.hpp
+    csrc/jit_kernels/heuristics/nvfp4_mega_moe.hpp
+    csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
+    deep_gemm/_C.py
+    deep_gemm/include/deep_gemm/epilogue/post_expert_norm.cuh
+    deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
+    deep_gemm/include/deep_gemm/layout/nvfp4_mega_moe.cuh
+    deep_gemm/mega_moe/nvfp4.py
+    deep_gemm/utils/nvfp4.py
+    tests/test_nvfp4_mega_moe.py
+  The image applies it as one commit by Ora Computing in /opt/deepgemm-nvfp4.
+  DeepGEMM's license:
+
+    MIT License
+
+    Copyright (c) 2025 DeepSeek
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+patches/vllm-ergo-nvfp4.patch
+  Modifies vLLM (https://github.com/vllm-project/vllm, Apache License 2.0, copyright
+  contributors to the vLLM project) as installed in vllm/vllm-openai:amazon-fmr-ergo
+  (vLLM 0.1.dev26190+g7fd7b0f93). Changes by Ora Computing; each modified file
+  carries a notice of the change:
+    vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py: relu2 and the
+      per-expert norm for NVFP4 experts.
+    vllm/models/ergo/model.py: NVFP4 routed experts, the MXFP8 shared expert, Ora's
+      NVFP4 checkpoint and the start checks.
+
+The image
+  Built on vllm/vllm-openai:amazon-fmr-ergo. The software in that base image keeps
+  its own licenses.

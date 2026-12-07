@@ -1,0 +1,1456 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ora Computing <>
+Date: Sun, 6 Dec 2026 10:58:19 +0000
+Subject: [PATCH] NVFP4 Mega MoE: relu2, shared experts and per-expert norm for
+ Ergo
+
+relu2 for the routed experts; MXFP8 or BF16 shared experts with relu2; the per-expert RMS norm of every expert output before the top-k weighted sum (post_expert_norm_scales).
+---
+ AI/nvfp4-mega-moe.md                          |  19 +-
+ csrc/apis/nvfp4_mega_moe.hpp                  |  69 ++--
+ .../jit_kernels/heuristics/nvfp4_mega_moe.hpp |  12 +-
+ .../impls/sm100_nvfp4_mega_moe.hpp            |  37 ++-
+ deep_gemm/_C.py                               |   8 +
+ .../deep_gemm/epilogue/post_expert_norm.cuh   |  62 +++-
+ .../deep_gemm/impls/sm100_nvfp4_mega_moe.cuh  | 298 +++++++++++++-----
+ .../deep_gemm/layout/nvfp4_mega_moe.cuh       |   5 +-
+ deep_gemm/mega_moe/nvfp4.py                   |  45 ++-
+ deep_gemm/utils/nvfp4.py                      |  11 +-
+ tests/test_nvfp4_mega_moe.py                  |  96 ++++--
+ 11 files changed, 490 insertions(+), 172 deletions(-)
+
+diff --git a/AI/nvfp4-mega-moe.md b/AI/nvfp4-mega-moe.md
+index 203d11a..b7b3e01 100644
+--- a/AI/nvfp4-mega-moe.md
++++ b/AI/nvfp4-mega-moe.md
+@@ -34,7 +34,7 @@ experts use their own input, so they do not inherit routed-input FP4 error.
+ ## Preparation and API
+ 
+ `deep_gemm.nvfp4_mega_moe` calls its own native `_C.nvfp4_mega_moe` entry
+-point, with a fixed per-16 NVFP4 recipe and SwiGLU activation. It does not
++point, with a fixed per-16 NVFP4 recipe and a SwiGLU or ReLU² activation. It does not
+ route through `fp8_fp4_mega_moe`. The existing FP8/FP4 API retains its per-32
+ recipe and original arguments; NVFP4 global scales and BF16 shared weights
+ are specific to the new entry point.
+@@ -120,13 +120,24 @@ weights exceed one (for example, a routed scaling factor folded into them).
+ This is a layer kernel; it does not compute routing scores or load model
+ checkpoints. NVFP4 SiTU is not implemented.
+ 
++`activation='relu2'` is `relu(x) ** 2` without a gate: L1 weights are
++`[E, intermediate_hidden, hidden]` (prepare them with
++`transform_weights_for_mega_moe(..., activation='relu2')`, which does not
++interleave rows), and `intermediate_hidden` is a multiple of 256. The L1 output
++is rounded to BF16 after `l1_alpha` and the per-token scale, and the square is
++rounded to BF16 again before the intermediate quantizer. It supports routed
++experts only, with native weights, and takes no clamp, alpha or beta. Create
++the buffer with `NVFP4SymmBuffer(..., activation='relu2')`: an ungated L1 has
++half as many N blocks, so the routed ring holds more live blocks.
++
+ ## Verification
+ 
+ `tests/test_nvfp4_mega_moe.py` checks `nvfp4_mega_moe` (`--mma-type nvfp4`) and `fp4_fp4_mega_moe`
+ (`--mma-type fp4xfp4`) against a PyTorch reference, laid out as upstream's `tests/test_mega_moe_inference.py`. The
+ reference decodes the FP4/FP8 operands, runs FP32 GEMMs, and reproduces the BF16 roundings, the L2 input
+ requantization, the activation, the routing, the post-expert norm and the shared expert. Each rank's experts run on
+-every rank's tokens. The test checks expert counts, finite outputs, bit-identical relaunches, TRT-LLM weights
++every rank's tokens. The reference requantizes the L2 input as the kernel does, with the FP32 reciprocal of each block
++scale: BF16 squares (ReLU²) land on E2M1 ties often, and a division rounds such a tie to the other neighbour. The test checks expert counts, finite outputs, bit-identical relaunches, TRT-LLM weights
+ bitwise against native ones, and a relative L2 error below 5e-3 (2e-2 for every row). Multi-node runs require a
+ common NVLink fabric domain and an extension built for the allocated machines.
+ 
+@@ -135,6 +146,10 @@ common NVLink fabric domain and an extension built for the allocated machines.
+ PYTHONPATH=. python tests/test_nvfp4_mega_moe.py --num-processes 4 --num-max-tokens-per-rank 1024 \
+   --hidden 6144 --intermediate-hidden 3072 --num-experts 128 --num-topk 4 --num-shared-experts 1 \
+   --activation-alpha 1.702 --activation-beta 1 --activation-clamp 7 --alphas 1 --l2-input-scales 1
++# ReLU² routed experts, per-expert alphas, per-token input scales and an L2 activation scale
++PYTHONPATH=. python tests/test_nvfp4_mega_moe.py --num-processes 4 --num-max-tokens-per-rank 1024 \
++  --hidden 8192 --intermediate-hidden 4096 --num-experts 256 --num-topk 8 \
++  --activation relu2 --alphas 1 --x-scales 1 --l2-input-scales 1
+ # FP4 x FP4 with per-expert scales, the post-expert norm and TRT-LLM weights (needs FlashInfer)
+ PYTHONPATH=. python tests/test_nvfp4_mega_moe.py --num-processes 4 --mma-type fp4xfp4 --num-max-tokens-per-rank 1024 \
+   --alphas 1 --l2-input-scales 1 --post-expert-norm 1 --weight-layout trtllm
+diff --git a/csrc/apis/nvfp4_mega_moe.hpp b/csrc/apis/nvfp4_mega_moe.hpp
+index 9a8e2bf..a5e26ef 100644
+--- a/csrc/apis/nvfp4_mega_moe.hpp
++++ b/csrc/apis/nvfp4_mega_moe.hpp
+@@ -116,7 +116,8 @@ static SymmBufferLayoutInfo build_symm_buffer_layout(
+     const int& num_max_tokens_per_rank, const int& num_topk,
+     const int& hidden, const int& intermediate_hidden,
+     const int& num_shared_experts = 0, const bool shared_bf16 = false,
+-    const bool with_post_expert_norm = false, const bool external_shared_input = false) {
++    const bool with_post_expert_norm = false, const bool external_shared_input = false,
++    const bool gated_activation = true) {
+     DG_HOST_ASSERT(num_ranks > 0 and num_ranks <= layout::kNumMaxRanks);
+     DG_HOST_ASSERT(num_experts % num_ranks == 0);
+     DG_HOST_ASSERT(num_shared_experts >= 0);
+@@ -143,11 +144,15 @@ static SymmBufferLayoutInfo build_symm_buffer_layout(
+     const int shared_intermediate_hidden = intermediate_hidden * num_shared_experts;
+ 
+     // Iterate all block candidates to get the maximum ring size
++    // NOTES: the capacity helper takes a gated intermediate width, so pass half the L1 width; ReLU² (no gate) has
++    // half as many L1 N blocks per M block, and its ring holds more live blocks
++    DG_HOST_ASSERT(gated_activation or intermediate_hidden % 256 == 0);
++    const int half_l1_width = gated_activation ? intermediate_hidden : intermediate_hidden / 2;
+     int num_ring_tokens = 0;
+     for (const auto& block_m: layout::inference::kCandidateBlockM) {
+         const auto num_pool_blocks = ceil_div(num_max_routed_tokens, block_m) + num_experts_per_rank;
+         const auto num_live_pool_blocks = mega_moe::inference::get_num_max_live_pool_blocks(
+-            num_pool_blocks, num_sms, hidden, intermediate_hidden);
++            num_pool_blocks, num_sms, hidden, half_l1_width);
+         num_ring_tokens = std::max(num_ring_tokens, num_live_pool_blocks * block_m);
+     }
+     num_ring_tokens = math::align(num_ring_tokens, layout::inference::kLCMCandidateBlockM);
+@@ -209,10 +214,11 @@ static std::tuple<int64_t, std::vector<int64_t>> get_symm_buffer_size_for_nvfp4_
+     const int& num_ranks, const int& num_experts,
+     const int& num_max_tokens_per_rank, const int& num_topk,
+     const int& hidden, const int& intermediate_hidden,
+-    const int& num_shared_experts = 0, const bool shared_bf16 = false) {
++    const int& num_shared_experts = 0, const bool shared_bf16 = false,
++    const bool gated_activation = true, const bool with_post_expert_norm = false) {
+     const auto layout_info = build_symm_buffer_layout(
+         num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
+-        hidden, intermediate_hidden, num_shared_experts, shared_bf16);
++        hidden, intermediate_hidden, num_shared_experts, shared_bf16, with_post_expert_norm, false, gated_activation);
+     return std::make_tuple(layout_info.num_bytes, layout_info.to_int_list());
+ }
+ 
+@@ -321,7 +327,9 @@ static void nvfp4_mega_moe(
+     const std::optional<torch::stable::Tensor>& l2_alpha_opt,
+     const float& l2_activation_scale,
+     const bool& use_x_scales,
+-    const std::string& activation
++    const std::string& activation,
++    const std::optional<torch::stable::Tensor>& post_expert_norm_scales_opt = std::nullopt,
++    const float& post_expert_norm_eps = 0.0f
+ ) {
+     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
+     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
+@@ -335,11 +343,15 @@ static void nvfp4_mega_moe(
+     const auto activation_clamp =
+         activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
+     DG_HOST_ASSERT(activation_clamp >= 0);
+-    DG_HOST_ASSERT(activation == "swiglu" or activation == "swiglustep");
+-    if (activation == "swiglustep") {
++    DG_HOST_ASSERT(activation == "swiglu" or activation == "swiglustep" or activation == "relu2");
++    // ReLU² has no gate: one L1 output per intermediate channel, BF16 shared experts only, no clamp, alpha or beta
++    const bool gated_activation = activation != "relu2";
++    const int l1_n_factor = gated_activation ? 2 : 1;
++    if (activation == "swiglustep" or not gated_activation)
+         DG_HOST_ASSERT(activation_alpha == 1.0f and activation_beta == 0.0f);
++    if (activation == "swiglustep")
+         DG_HOST_ASSERT(not shared_l1_weights_tuple_opt.has_value());
+-    }
++    DG_HOST_ASSERT(gated_activation or not activation_clamp_opt.has_value());
+     DG_HOST_ASSERT(std::isfinite(activation_alpha));
+     DG_HOST_ASSERT(std::isfinite(activation_beta));
+ 
+@@ -357,12 +369,12 @@ static void nvfp4_mega_moe(
+     DG_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
+     DG_HOST_ASSERT(num_experts_per_rank == num_experts_per_rank_);
+     DG_HOST_ASSERT(hidden == hidden_);
+-    DG_HOST_ASSERT(intermediate_hidden_2 == 2 * intermediate_hidden);
++    DG_HOST_ASSERT(intermediate_hidden_2 == l1_n_factor * intermediate_hidden);
+     DG_HOST_ASSERT(l1_weights.is_contiguous() and l2_weights.is_contiguous());
+ 
+     DG_HOST_ASSERT(y.dim() == 2 and y.size(1) == hidden);
+     DG_HOST_ASSERT(y.scalar_type() == torch::headeronly::ScalarType::BFloat16 and y.is_contiguous() and y.device().type() == torch::headeronly::kCUDA);
+-    DG_HOST_ASSERT(hidden % 128 == 0 and intermediate_hidden % 128 == 0);
++    DG_HOST_ASSERT(hidden % 128 == 0 and intermediate_hidden % (gated_activation ? 128 : 256) == 0);
+     for (const auto& alpha: {l1_alpha_opt, l2_alpha_opt}) {
+         if (alpha.has_value()) {
+             DG_HOST_ASSERT(alpha->scalar_type() == torch::headeronly::ScalarType::Float and alpha->is_contiguous());
+@@ -374,7 +386,7 @@ static void nvfp4_mega_moe(
+     // Packed E4M3 block-scale bytes, MN-major and TMA aligned.
+     constexpr int kGranMN = 1;
+     constexpr int kGranK = 16;
+-    check_sf_layout(l1_weights_sf, intermediate_hidden * 2, hidden, kGranMN, kGranK,
++    check_sf_layout(l1_weights_sf, intermediate_hidden * l1_n_factor, hidden, kGranMN, kGranK,
+                     num_experts_per_rank, true, false, torch::headeronly::ScalarType::Int);
+     check_sf_layout(l2_weights_sf, hidden, intermediate_hidden, kGranMN, kGranK,
+                     num_experts_per_rank, true, false, torch::headeronly::ScalarType::Int);
+@@ -394,7 +406,7 @@ static void nvfp4_mega_moe(
+ 
+         DG_HOST_ASSERT(shared_intermediate_hidden % intermediate_hidden == 0);
+         DG_HOST_ASSERT(shared_l1_weights.dim() == 2 and shared_l2_weights.dim() == 2);
+-        DG_HOST_ASSERT(shared_l1_weights.size(0) == shared_intermediate_hidden * 2);
++        DG_HOST_ASSERT(shared_l1_weights.size(0) == shared_intermediate_hidden * l1_n_factor);
+         DG_HOST_ASSERT(shared_l1_weights.size(1) == hidden);
+         DG_HOST_ASSERT(shared_l2_weights.size(0) == hidden);
+         DG_HOST_ASSERT(shared_bf16 or shared_l1_weights.scalar_type() == torch::headeronly::ScalarType::Float8_e4m3fn);
+@@ -407,7 +419,7 @@ static void nvfp4_mega_moe(
+             DG_HOST_ASSERT(not sf1.has_value() and not sf2.has_value());
+         } else {
+             DG_HOST_ASSERT(sf1.has_value() and sf2.has_value());
+-            check_sf_layout(shared_l1_weights_sf, shared_intermediate_hidden * 2, hidden, kGranMN, 32,
++            check_sf_layout(shared_l1_weights_sf, shared_intermediate_hidden * l1_n_factor, hidden, kGranMN, 32,
+                             std::nullopt, true, false, torch::headeronly::ScalarType::Int);
+             check_sf_layout(shared_l2_weights_sf, hidden, shared_intermediate_hidden, kGranMN, 32,
+                             std::nullopt, true, false, torch::headeronly::ScalarType::Int);
+@@ -421,6 +433,17 @@ static void nvfp4_mega_moe(
+         DG_HOST_ASSERT(cumulative_local_expert_recv_stats->is_contiguous());
+     }
+ 
++    // Per-expert post-expert norm scales: one row per local expert, then one for the shared experts
++    const bool with_post_expert_norm = post_expert_norm_scales_opt.has_value();
++    if (with_post_expert_norm) {
++        const auto& scales = *post_expert_norm_scales_opt;
++        DG_HOST_ASSERT(scales.scalar_type() == torch::headeronly::ScalarType::Float and scales.is_contiguous());
++        DG_HOST_ASSERT(scales.dim() == 2 and scales.size(1) == hidden);
++        DG_HOST_ASSERT(scales.size(0) == num_experts_per_rank + (num_shared_experts > 0 ? 1 : 0));
++        DG_HOST_ASSERT(scales.device() == y.device());
++        DG_HOST_ASSERT(std::isfinite(post_expert_norm_eps) and post_expert_norm_eps >= 0);
++    }
++
+     // Check buffer bytes
+     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
+     const auto num_experts_ = num_experts_per_rank * num_ranks;
+@@ -428,7 +451,7 @@ static void nvfp4_mega_moe(
+         num_ranks, num_experts,
+         num_max_tokens_per_rank, num_topk,
+         hidden, intermediate_hidden,
+-        num_shared_experts, shared_bf16
++        num_shared_experts, shared_bf16, with_post_expert_norm, false, gated_activation
+     );
+     DG_HOST_ASSERT(torch_compat::nbytes(sym_buffer) >= static_cast<size_t>(layout_info.num_bytes));
+     DG_HOST_ASSERT(num_experts == num_experts_);
+@@ -460,7 +483,9 @@ static void nvfp4_mega_moe(
+                    activation_clamp, activation == "swiglustep", activation_alpha, activation_beta, fast_math,
+                    l1_alpha_opt.has_value() ? l1_alpha_opt->const_data_ptr<float>() : nullptr, 1,
+                    l2_alpha_opt.has_value() ? l2_alpha_opt->const_data_ptr<float>() : nullptr,
+-                   l2_activation_scale, nullptr, use_x_scales, nullptr, 0.0f, false);
++                   l2_activation_scale, nullptr, use_x_scales,
++                   with_post_expert_norm ? post_expert_norm_scales_opt->const_data_ptr<float>() : nullptr,
++                   post_expert_norm_eps, false, gated_activation, with_post_expert_norm);
+     } else {
+         DG_HOST_UNREACHABLE("Unsupported architecture");
+     }
+@@ -691,13 +716,13 @@ static int64_t get_block_m_for_fp4_fp4_mega_moe(
+ static std::tuple<int64_t, std::vector<int64_t>> get_symm_buffer_size_for_nvfp4_mega_moe(
+     int64_t num_ranks, int64_t num_experts, int64_t num_max_tokens_per_rank,
+     int64_t num_topk, int64_t hidden, int64_t intermediate_hidden,
+-    int64_t num_shared_experts, bool shared_bf16) {
++    int64_t num_shared_experts, bool shared_bf16, bool gated_activation, bool with_post_expert_norm) {
+     return nvfp4_mega::get_symm_buffer_size_for_nvfp4_mega_moe(
+         nvfp4_mega::checked_int(num_ranks), nvfp4_mega::checked_int(num_experts),
+         nvfp4_mega::checked_int(num_max_tokens_per_rank),
+         nvfp4_mega::checked_int(num_topk), nvfp4_mega::checked_int(hidden),
+         nvfp4_mega::checked_int(intermediate_hidden),
+-        nvfp4_mega::checked_int(num_shared_experts), shared_bf16);
++        nvfp4_mega::checked_int(num_shared_experts), shared_bf16, gated_activation, with_post_expert_norm);
+ }
+ 
+ static nvfp4_mega::SymmBufferSlice _slice_symm_buffer_for_nvfp4_mega_moe(
+@@ -722,7 +747,8 @@ static void nvfp4_mega_moe(
+     double activation_alpha, double activation_beta,
+     const std::optional<torch::stable::Tensor>& l1_alpha,
+     const std::optional<torch::stable::Tensor>& l2_alpha,
+-    double l2_activation_scale, bool use_x_scales, const std::string& activation) {
++    double l2_activation_scale, bool use_x_scales, const std::string& activation,
++    const std::optional<torch::stable::Tensor>& post_expert_norm_scales, double post_expert_norm_eps) {
+     DG_HOST_ASSERT(shared_l1_weights.has_value() == shared_l2_weights.has_value());
+     std::optional<std::tuple<torch::stable::Tensor, std::optional<torch::stable::Tensor>>> shared_l1;
+     std::optional<std::tuple<torch::stable::Tensor, std::optional<torch::stable::Tensor>>> shared_l2;
+@@ -742,7 +768,8 @@ static void nvfp4_mega_moe(
+             : std::nullopt,
+         fast_math, static_cast<float>(activation_alpha),
+         static_cast<float>(activation_beta), l1_alpha, l2_alpha,
+-        static_cast<float>(l2_activation_scale), use_x_scales, activation);
++        static_cast<float>(l2_activation_scale), use_x_scales, activation,
++        post_expert_norm_scales, static_cast<float>(post_expert_norm_eps));
+ }
+ 
+ static std::tuple<int64_t, std::vector<int64_t>> get_symm_buffer_size_for_fp4_fp4_mega_moe(
+@@ -800,12 +827,12 @@ static void fp4_fp4_mega_moe(
+ STABLE_TORCH_LIBRARY_FRAGMENT(deep_gemm, m) {
+     m.def("get_token_alignment_for_nvfp4_mega_moe() -> int");
+     m.def("get_block_m_for_nvfp4_mega_moe(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_tokens, int num_topk) -> int");
+-    m.def("get_symm_buffer_size_for_nvfp4_mega_moe(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, int num_shared_experts=0, bool shared_bf16=False) -> (int, int[])");
++    m.def("get_symm_buffer_size_for_nvfp4_mega_moe(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, int num_shared_experts=0, bool shared_bf16=False, bool gated_activation=True, bool with_post_expert_norm=False) -> (int, int[])");
+     m.def("_slice_symm_buffer_for_nvfp4_mega_moe(Tensor(a) buffer, int[] layout_info) -> (Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a), Tensor(a))");
+     m.def("get_block_m_for_fp4_fp4_mega_moe(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_tokens, int num_topk) -> int");
+     m.def("get_symm_buffer_size_for_fp4_fp4_mega_moe(int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, int num_shared_experts=0) -> (int, int[])");
+     m.def("fp4_fp4_mega_moe(Tensor(a!) y, Tensor l1_weights_tuple, Tensor l1_weights_tuple_sf, Tensor l2_weights_tuple, Tensor l2_weights_tuple_sf, Tensor? shared_l1_weights_opt, Tensor? shared_l2_weights_opt, Tensor? x_bf16_opt, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, int[3] recipe, str activation, float? activation_clamp_opt, bool fast_math, Tensor? l1_alphas_opt, Tensor? l2_alphas_opt, Tensor? a2_scales_opt, Tensor? post_expert_norm_gamma_opt, float post_expert_norm_eps, str weight_layout) -> ()");
+-    m.def("nvfp4_mega_moe(Tensor(a!) y, Tensor l1_weights_tuple, Tensor l1_weights_tuple_sf, Tensor l2_weights_tuple, Tensor l2_weights_tuple_sf, Tensor? shared_l1_weights_tuple_opt, Tensor? shared_l1_weights_tuple_opt_sf, Tensor? shared_l2_weights_tuple_opt, Tensor? shared_l2_weights_tuple_opt_sf, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, float? activation_clamp_opt, bool fast_math, float activation_alpha, float activation_beta, Tensor? l1_alpha=None, Tensor? l2_alpha=None, float l2_activation_scale=1.0, bool use_x_scales=False, str activation='swiglu') -> ()");
++    m.def("nvfp4_mega_moe(Tensor(a!) y, Tensor l1_weights_tuple, Tensor l1_weights_tuple_sf, Tensor l2_weights_tuple, Tensor l2_weights_tuple_sf, Tensor? shared_l1_weights_tuple_opt, Tensor? shared_l1_weights_tuple_opt_sf, Tensor? shared_l2_weights_tuple_opt, Tensor? shared_l2_weights_tuple_opt_sf, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, float? activation_clamp_opt, bool fast_math, float activation_alpha, float activation_beta, Tensor? l1_alpha=None, Tensor? l2_alpha=None, float l2_activation_scale=1.0, bool use_x_scales=False, str activation='swiglu', Tensor? post_expert_norm_scales=None, float post_expert_norm_eps=0.0) -> ()");
+ }
+ 
+ STABLE_TORCH_LIBRARY_IMPL(deep_gemm, CompositeExplicitAutograd, m) {
+diff --git a/csrc/jit_kernels/heuristics/nvfp4_mega_moe.hpp b/csrc/jit_kernels/heuristics/nvfp4_mega_moe.hpp
+index 9539c60..69f45d9 100644
+--- a/csrc/jit_kernels/heuristics/nvfp4_mega_moe.hpp
++++ b/csrc/jit_kernels/heuristics/nvfp4_mega_moe.hpp
+@@ -171,7 +171,7 @@ static std::pair<int, int> get_pipeline_config_for_nvfp4_mega_moe(
+     const int& num_bytes_per_pull, const int& store_block_m,
+     const int& sf_block_m, const int& sf_block_n, const int& gran_k,
+     const int& num_dispatch_warps, const int& num_epilogue_warps,
+-    const bool shared_bf16 = false) {
++    const bool shared_bf16 = false, const bool gated_activation = true) {
+     constexpr int kSmemAlignment = 1024;
+     constexpr int kNumEpilogueStages = 2;
+     constexpr int kNumTMAStoreStages = 2;
+@@ -190,7 +190,10 @@ static std::pair<int, int> get_pipeline_config_for_nvfp4_mega_moe(
+ 
+     // C/D output region: max of L1 output staging and L2 BF16 staging.
+     const auto num_epilogue_warpgroups = num_epilogue_warps / 4;
+-    const int smem_cd_l1 = num_epilogue_warpgroups * store_block_m * (block_n / 2) * kNumTMAStoreStages * num_mma_elem_bytes;
++    // NOTES: a BF16 shared ReLU² tile is 256 bytes wide; the kernel stages it as two 128-byte halves
++    const int l1_out_block_n = gated_activation ? block_n / 2 : block_n;
++    const int l1_stage_n = shared_bf16 and not gated_activation ? l1_out_block_n / 2 : l1_out_block_n;
++    const int smem_cd_l1 = num_epilogue_warpgroups * store_block_m * l1_stage_n * kNumTMAStoreStages * num_mma_elem_bytes;
+     const int smem_cd_l2 = num_epilogue_warpgroups * store_block_m * block_n * static_cast<int>(sizeof(nv_bfloat16));
+     const int smem_cd = align(std::max(smem_cd_l1, smem_cd_l2), kSmemAlignment);
+ 
+@@ -239,7 +242,8 @@ static NVFP4MegaMoEConfig get_nvfp4_mega_moe_config(
+     const int& num_ring_tokens,
+     const int& num_sf_ring_tokens,
+     const bool shared_bf16 = false,
+-    const bool is_fp4_fp4_api = false) {
++    const bool is_fp4_fp4_api = false,
++    const bool gated_activation = true) {
+ 
+     // Block config
+     const auto [cluster_size, block_m, store_block_m, block_k, num_epilogue_threads] =
+@@ -275,7 +279,7 @@ static NVFP4MegaMoEConfig get_nvfp4_mega_moe_config(
+         block_m, block_n, block_k, num_bytes_per_pull, store_block_m,
+         sf_block_m, sf_block_n, gran_k,
+         num_dispatch_threads / 32, num_epilogue_threads / 32,
+-        shared_bf16);
++        shared_bf16, gated_activation);
+ 
+     // Launch variants
+     const auto [compact_dispatch, batched_sf_pulls, decode_shaped] = get_launch_variants_for_nvfp4_mega_moe(
+diff --git a/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp b/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
+index 91687a6..a06609a 100644
+--- a/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
++++ b/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
+@@ -49,14 +49,20 @@ static void sm100_nvfp4_mega_moe(
+     const float& l2_activation_scale, const float* l2_activation_scales,
+     const bool& use_x_scales,
+     const float* post_expert_norm_gamma, const float& post_expert_norm_eps,
+-    const bool& is_fp4_fp4_api
++    const bool& is_fp4_fp4_api,
++    const bool& gated_activation = true,
++    const bool& per_expert_norm_scales = false
+ ) {
+     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
+     const auto num_experts = num_experts_per_rank * num_ranks;
+     const auto num_ring_tokens = static_cast<int>(l1_acts.size(0));
+     const auto num_sf_ring_tokens = static_cast<int>(l1_acts_sf.size(0));
+     const auto shared_intermediate_hidden = intermediate_hidden * num_shared_experts;
++    // L1 output features: gate/up pairs, or one per intermediate channel (ReLU²)
++    const auto l1_shape_n = intermediate_hidden * (gated_activation ? 2 : 1);
+     const bool shared_bf16 = num_shared_experts > 0 and shared_l1_weights.scalar_type() == torch::headeronly::ScalarType::BFloat16;
++    DG_HOST_ASSERT(gated_activation or not use_trtllm_weights);
++    DG_HOST_ASSERT(not per_expert_norm_scales or post_expert_norm_gamma != nullptr);
+     // BF16 shared tasks use half the logical K per stage, keeping the routed
+     // pipeline's byte footprint and stage count identical to MXFP8 shared tasks.
+     const bool shared_full_k = deep_jit::get_env<int>("DG_NVFP4_MOE_SHARED_FULL_K") != 0;
+@@ -66,7 +72,7 @@ static void sm100_nvfp4_mega_moe(
+         num_ranks, num_experts, num_experts_per_rank,
+         num_max_tokens_per_rank, num_tokens, num_topk, hidden, intermediate_hidden,
+         num_ring_tokens, num_sf_ring_tokens,
+-        shared_bf16 and shared_full_k, is_fp4_fp4_api);
++        shared_bf16 and shared_full_k, is_fp4_fp4_api, gated_activation);
+     const int shared_block_k = config.block_k / (shared_bf16 and not shared_full_k ? 2 : 1);
+     if constexpr (use_trtllm_weights) {
+         // The shuffled TMA boxes and the L1 output packing use exactly 128 rows
+@@ -90,24 +96,25 @@ static void sm100_nvfp4_mega_moe(
+                                                         1, 0, 0, false,
+                                                         sf_smem_outer_dim);
+     const auto tensor_map_l1_weights = make_tma_2d_desc(l1_weights,
+-                                                        hidden, num_experts_per_rank * intermediate_hidden * 2,
++                                                        hidden, num_experts_per_rank * l1_shape_n,
+                                                         config.block_k, config.load_block_n,
+                                                         static_cast<int>(l1_weights.stride(-2)),
+                                                         config.block_k / 2, 0, false, false);
+     const auto tensor_map_l1_weights_sf = use_trtllm_weights ? trtllm::make_trtllm_fp4_sf_tma_desc(
+         l1_weights_sf, true, num_experts_per_rank * intermediate_hidden * 2 / 128,
+         hidden / 64, sf_smem_outer_dim, config.block_n / 128) : make_tma_sf_desc(cute::UMMA::Major::MN, l1_weights_sf,
+-                                                           intermediate_hidden * 2, hidden,
++                                                           l1_shape_n, hidden,
+                                                            config.block_n, kGranK,
+                                                            num_experts_per_rank, 0, 0, false,
+                                                            sf_smem_outer_dim);
+     // NOTES: L1 output and L2 activations are essentially the same tensor.
+-    // Post-SwiGLU output has 64 logical FP4 values per tile: a 32-byte swizzle.
++    // Post-SwiGLU output has 64 logical FP4 values per tile: a 32-byte swizzle. ReLU² output has 128: 64 bytes.
++    const int l1_out_block_n = gated_activation ? config.block_n / 2 : config.block_n;
+     const auto tensor_map_l1_output = make_tma_2d_desc(l2_acts,
+                                                        intermediate_hidden, config.num_ring_tokens,
+-                                                       config.block_n / 2, config.store_block_m,
++                                                       l1_out_block_n, config.store_block_m,
+                                                        static_cast<int>(l2_acts.stride(-2)),
+-                                                       32, 0, false, false);
++                                                       l1_out_block_n / 2, 0, false, false);
+     const auto tensor_map_l2_acts = make_tma_2d_desc(l2_acts,
+                                                      intermediate_hidden, config.num_ring_tokens,
+                                                      config.block_k, config.load_block_m,
+@@ -150,22 +157,24 @@ static void sm100_nvfp4_mega_moe(
+         config.block_k / 128) : tensor_map_l1_acts_sf;
+     const auto tensor_map_shared_l1_weights = num_shared_experts > 0 ? make_tma_2d_desc(
+         shared_l1_weights,
+-        hidden, shared_intermediate_hidden * 2,
++        hidden, shared_intermediate_hidden * (gated_activation ? 2 : 1),
+         shared_block_k, config.load_block_n,
+         static_cast<int>(shared_l1_weights.stride(-2)),
+         config.swizzle_weights_mode) : tensor_map_l1_weights;
+     const auto tensor_map_shared_l1_weights_sf = num_shared_experts > 0 and not shared_bf16 ? make_tma_sf_desc(
+         cute::UMMA::Major::MN, shared_l1_weights_sf,
+-        shared_intermediate_hidden * 2, hidden,
++        shared_intermediate_hidden * (gated_activation ? 2 : 1), hidden,
+         config.block_n, 32,
+         1, 0, 0, false,
+         config.block_k / 128) : tensor_map_l1_weights_sf;
++    // Shared L1 output rows of a store: 64 BF16 channels (128B swizzle) per TMA store stage, 64 gated MXFP8
++    // channels (64B swizzle), or 128 ReLU² MXFP8 channels (128B swizzle)
+     const auto tensor_map_shared_l1_output = num_shared_experts > 0 ? make_tma_2d_desc(
+         shared_l2_acts,
+         shared_intermediate_hidden, num_max_tokens_per_rank,
+-        config.block_n / 2, config.store_block_m,
++        (shared_bf16 or gated_activation) ? config.block_n / 2 : config.block_n, config.store_block_m,
+         static_cast<int>(shared_l2_acts.stride(-2)),
+-        config.swizzle_acts_mode / (shared_bf16 ? 1 : 2)) : tensor_map_l1_output;
++        config.swizzle_acts_mode / ((shared_bf16 or not gated_activation) ? 1 : 2)) : tensor_map_l1_output;
+     const auto tensor_map_shared_l2_acts = num_shared_experts > 0 ? make_tma_2d_desc(
+         shared_l2_acts,
+         shared_intermediate_hidden, num_max_tokens_per_rank,
+@@ -254,7 +263,7 @@ static void __instantiate_kernel() {{
+         {},
+         {}, {}, {},
+         {}, {}, {}, {}, {},
+-        {}, {}, {}
++        {}, {}, {}, {}, {}
+     >);
+ }};
+ )", num_max_tokens_per_rank,
+@@ -284,7 +293,9 @@ static void __instantiate_kernel() {{
+         config.decode_shaped ? "true" : "false",
+         post_expert_norm_gamma != nullptr ? "true" : "false",
+         use_trtllm_weights ? "true" : "false",
+-        is_fp4_fp4_api and num_shared_experts > 0 ? "true" : "false"));
++        is_fp4_fp4_api and num_shared_experts > 0 ? "true" : "false",
++        gated_activation ? "true" : "false",
++        per_expert_norm_scales ? "true" : "false"));
+ 
+     // Launch
+     jit->launch(
+diff --git a/deep_gemm/_C.py b/deep_gemm/_C.py
+index efe45a5..27e6bb7 100644
+--- a/deep_gemm/_C.py
++++ b/deep_gemm/_C.py
+@@ -643,6 +643,8 @@ def nvfp4_mega_moe(
+     l2_activation_scale=1.0,
+     use_x_scales=False,
+     activation="swiglu",
++    post_expert_norm_scales=None,
++    post_expert_norm_eps=0.0,
+ ):
+     return _torch_ops.nvfp4_mega_moe(
+         y,
+@@ -670,6 +672,8 @@ def nvfp4_mega_moe(
+         l2_activation_scale,
+         use_x_scales,
+         activation,
++        post_expert_norm_scales,
++        post_expert_norm_eps,
+     )
+ 
+ 
+@@ -997,6 +1001,8 @@ def get_symm_buffer_size_for_nvfp4_mega_moe(
+     intermediate_hidden,
+     num_shared_experts=0,
+     shared_bf16=False,
++    gated_activation=True,
++    with_post_expert_norm=False,
+ ):
+     num_bytes, layout_info = _torch_ops.get_symm_buffer_size_for_nvfp4_mega_moe(
+         num_ranks,
+@@ -1007,6 +1013,8 @@ def get_symm_buffer_size_for_nvfp4_mega_moe(
+         intermediate_hidden,
+         num_shared_experts,
+         shared_bf16,
++        gated_activation,
++        with_post_expert_norm,
+     )
+ 
+     def slice_input_buffers(buffer):
+diff --git a/deep_gemm/include/deep_gemm/epilogue/post_expert_norm.cuh b/deep_gemm/include/deep_gemm/epilogue/post_expert_norm.cuh
+index f99eb63..3c2430d 100644
+--- a/deep_gemm/include/deep_gemm/epilogue/post_expert_norm.cuh
++++ b/deep_gemm/include/deep_gemm/epilogue/post_expert_norm.cuh
+@@ -15,7 +15,8 @@
+ //     (`get_partial_sum_sq` and `store_partial`); the rows' readiness release publishes them with the rows
+ //   - the combine sums a row's partials (`reduce_sum_sq`), scales the row (`get_scale`) and applies `gamma` once to
+ //     the reduced FP32 sum (`apply_gamma`)
+-// FP8/FP4 writes partials of the unscaled row and applies a separate gain to each expert's output.
++// FP8/FP4, and NVFP4 with per-expert scales, write partials of the unscaled row and send each expert's output scaled by
++// its own gain row (`scale_and_get_partial_sum_sq`); the combine then applies `get_scale` only.
+ namespace deep_gemm::epilogue::post_expert_norm {
+ 
+ template <uint32_t kHidden>
+@@ -43,15 +44,32 @@ CUTLASS_DEVICE float get_partial_sum_sq(const float4& packed, const float* gamma
+     return partial;
+ }
+ 
+-// GEMM2 epilogue: the partial of columns `[n_idx, n_idx + 128)` of a row, into slot `topk_idx` of token `token_idx`
+-// of `norm_buffer` on rank `dst_rank_idx`; the half warp's `packed` values and `gamma` are as in `get_partial_sum_sq`
++// Per-expert scales: the squared norm of the unscaled row's 128 columns a half warp owns (valid in every lane of the
++// half warp), and the lane's 8 BF16 values (`packed`) multiplied by their gains (`scales`) and rounded to BF16
++CUTLASS_DEVICE float scale_and_get_partial_sum_sq(float4& packed, const float2 (&scales)[4]) {
++    auto* bf16_values = reinterpret_cast<nv_bfloat162*>(&packed);
++    float partial = 0.0f;
++    #pragma unroll
++    for (uint32_t q = 0; q < 4; ++ q) {
++        const auto v = ptx::cvt_bf16x2_to_fp32x2(bf16_values[q]);
++        partial += v.x * v.x + v.y * v.y;
++        bf16_values[q] = __float22bfloat162_rn(__fmul2_rn(v, scales[q]));
++    }
++    const auto active = __activemask();
++    #pragma unroll
++    for (uint32_t offset = 8; offset > 0; offset >>= 1)
++        partial += __shfl_xor_sync(active, partial, offset, 16);
++    return partial;
++}
++
++// GEMM2 epilogue: a partial of columns `[n_idx, n_idx + 128)` of a row, valid in every lane of the half warp, into
++// slot `topk_idx` of token `token_idx` of `norm_buffer` on rank `dst_rank_idx`
+ template <typename norm_buffer_t, typename sym_buffer_t>
+-CUTLASS_DEVICE void store_partial(const float4& packed, const float* gamma,
+-                                  const norm_buffer_t& norm_buffer,
+-                                  const uint32_t& topk_idx, const uint32_t& token_idx, const uint32_t& n_idx,
+-                                  const sym_buffer_t& sym_buffer, const uint32_t& dst_rank_idx,
+-                                  const uint32_t& lane_idx) {
+-    const float partial = get_partial_sum_sq(packed, gamma);
++CUTLASS_DEVICE void store_partial_sum_sq(const float& partial,
++                                         const norm_buffer_t& norm_buffer,
++                                         const uint32_t& topk_idx, const uint32_t& token_idx, const uint32_t& n_idx,
++                                         const sym_buffer_t& sym_buffer, const uint32_t& dst_rank_idx,
++                                         const uint32_t& lane_idx) {
+     if (lane_idx % 16 == 0) {
+         auto* dst = norm_buffer.get_rank_buffer(topk_idx)
+             .get_data_buffer(token_idx).template get_base_ptr<float>() + n_idx / 128;
+@@ -59,6 +77,17 @@ CUTLASS_DEVICE void store_partial(const float4& packed, const float* gamma,
+     }
+ }
+ 
++// GEMM2 epilogue: the partial of `x * gamma` (`get_partial_sum_sq`), stored as in `store_partial_sum_sq`
++template <typename norm_buffer_t, typename sym_buffer_t>
++CUTLASS_DEVICE void store_partial(const float4& packed, const float* gamma,
++                                  const norm_buffer_t& norm_buffer,
++                                  const uint32_t& topk_idx, const uint32_t& token_idx, const uint32_t& n_idx,
++                                  const sym_buffer_t& sym_buffer, const uint32_t& dst_rank_idx,
++                                  const uint32_t& lane_idx) {
++    store_partial_sum_sq(get_partial_sum_sq(packed, gamma), norm_buffer, topk_idx, token_idx, n_idx,
++                         sym_buffer, dst_rank_idx, lane_idx);
++}
++
+ // Combine: the sum of a row's `kNumPartials` partials, valid in every lane of the warp
+ // NOTES: peers write the partials during the kernel, so they are read with coherent loads, after the rows' readiness
+ // acquire (and a warp sync) orders them
+@@ -77,17 +106,18 @@ CUTLASS_DEVICE float get_scale(const float& sum_sq, const float& eps, const floa
+     return rsqrtf(sum_sq / static_cast<float>(kHidden) + eps) * topk_weight;
+ }
+ 
+-// Combine: lane `i < kNumTopk` gets slot `i`'s scale (`get_scale` with its `topk_weight`), other lanes keep their
+-// `topk_weight`. Slots outside `slot_mask` (a warp-uniform mask) are not read. Every slot's partial loads are issued
+-// before the warp reductions, so their latencies overlap
+-template <uint32_t kHidden, uint32_t kNumTopk, typename norm_buffer_t>
++// Combine: lane `i < kNumSlots` gets slot `i`'s scale (`get_scale` with its `topk_weight`), other lanes keep their
++// `topk_weight`. The slots are the top-k slots, and the shared slot (`kNumSlots = kNumTopk + 1`, unit weight) with
++// per-expert scales. Slots outside `slot_mask` (a warp-uniform mask) are not read. Every slot's partial loads are
++// issued before the warp reductions, so their latencies overlap
++template <uint32_t kHidden, uint32_t kNumSlots, typename norm_buffer_t>
+ CUTLASS_DEVICE float get_slot_scales(const norm_buffer_t& norm_buffer, const uint32_t& token_idx,
+                                      const uint32_t& slot_mask, const float& topk_weight, const float& eps,
+                                      const uint32_t& lane_idx) {
+     constexpr uint32_t kNumPartialsPerLane = math::constexpr_ceil_div(kNumPartials<kHidden>, 32u);
+-    float sum_sq[kNumTopk];
++    float sum_sq[kNumSlots];
+     #pragma unroll
+-    for (uint32_t i = 0; i < kNumTopk; ++ i) {
++    for (uint32_t i = 0; i < kNumSlots; ++ i) {
+         const auto partials = norm_buffer.get_rank_buffer(i).get_data_buffer(token_idx).template get_base_ptr<float>();
+         sum_sq[i] = 0.0f;
+         #pragma unroll
+@@ -99,7 +129,7 @@ CUTLASS_DEVICE float get_slot_scales(const norm_buffer_t& norm_buffer, const uin
+     }
+     float scale = topk_weight;
+     #pragma unroll
+-    for (uint32_t i = 0; i < kNumTopk; ++ i) {
++    for (uint32_t i = 0; i < kNumSlots; ++ i) {
+         const float slot_sum_sq = math::warp_reduce_sum<32>(sum_sq[i]);
+         if (lane_idx == i)
+             scale = get_scale<kHidden>(slot_sum_sq, eps, topk_weight);
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
+index 7a81dd0..cdf8c58 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
+@@ -55,9 +55,14 @@ template <
+     // TRT-LLM weights (`layout/trtllm_weights.cuh`)
+     bool kUseTrtllmWeights,
+     bool kExternalSharedInput,
++    // Gate/up pairs (SwiGLU), or one L1 output per intermediate channel (ReLU²)
++    bool kGatedActivation,
++    // With `kWithPostExpertNorm`: one gain row per local expert (and one for the shared experts) applied to each output
++    // after its RMS, as the FP8/FP4 kernel does, instead of one `gamma` shared by all experts and applied before the RMS
++    bool kPerExpertNormScales,
+     bool kSharedBF16 = cute::is_same_v<shared_dtype_t, cutlass::bfloat16_t>,
+     bool kHasShared = (kNumSharedExperts > 0),
+-    uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
++    uint32_t L1_SHAPE_N = kIntermediateHidden * (kGatedActivation ? 2 : 1),
+     uint32_t L1_SHAPE_K = kHidden,
+     uint32_t L2_SHAPE_N = kHidden,
+     uint32_t L2_SHAPE_K = kIntermediateHidden,
+@@ -85,7 +90,8 @@ sm100_nvfp4_mega_moe_impl(
+     // caller, or (if non-null) one per local expert, which the kernel folds into the L2 alpha
+     const float l2_activation_scale,
+     const float* l2_activation_scales,
+-    // Post-expert norm gain (`kHidden` values, applied before the RMS) and epsilon
++    // Post-expert norm gain and epsilon: `kHidden` values applied before the RMS, or with `kPerExpertNormScales`
++    // `kNumExpertsPerRank` rows of `kHidden` values (one more for the shared experts) applied after it
+     const float* post_expert_norm_gamma,
+     const float post_expert_norm_eps,
+     const uint32_t num_tokens,
+@@ -119,10 +125,12 @@ sm100_nvfp4_mega_moe_impl(
+     DG_STATIC_ASSERT(kNumNonEpilogueThreads == 128, "Invalid number of MMA non-epilogue threads");
+     DG_STATIC_ASSERT(kNumEpilogueThreads % 128 == 0, "Invalid number of MMA epilogue and combine threads");
+     DG_STATIC_ASSERT(kNumExperts % kNumRanks == 0, "Invalid number of experts or ranks");
+-    DG_STATIC_ASSERT(not kWithPostExpertNorm or not kHasShared,
+-                     "Post-expert norm cannot be combined with shared experts: the shared contribution would bypass the norm");
++    DG_STATIC_ASSERT(not kWithPostExpertNorm or not kHasShared or kPerExpertNormScales,
++                     "The shared-gain post-expert norm cannot be combined with shared experts: the shared contribution would bypass the norm");
++    DG_STATIC_ASSERT(not kPerExpertNormScales or kWithPostExpertNorm, "Per-expert norm scales need the post-expert norm");
+     DG_STATIC_ASSERT(not kUseTrtllmWeights or (not kHasShared and BLOCK_N == 128 and SF_BLOCK_N == 128),
+                      "TRT-LLM NVFP4 weights require no shared experts and 128-row tiles");
++    DG_STATIC_ASSERT(kGatedActivation or not kUseTrtllmWeights, "ReLU² takes native weights only");
+ 
+     // Launch variants chosen by the host heuristics, each leaving the output bitwise identical:
+     //   - `kCompactDispatch`: only the SMs that own input tokens take part in the dispatch count exchange, so a small
+@@ -171,7 +179,10 @@ sm100_nvfp4_mega_moe_impl(
+     );
+     const auto workspace = buffer.workspace;
+ 
+-    using L2KBlockDependency = mega_moe::inference::L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K>;
++    // NOTES: the dependency takes a gated width; without a gate, one L1 N block feeds one L2 K block
++    constexpr uint32_t kDependencyNScale = kGatedActivation ? 1 : 2;
++    using L2KBlockDependency = mega_moe::inference::L2KBlockDependency<
++        L1_SHAPE_N * kDependencyNScale, BLOCK_N * kDependencyNScale, BLOCK_K>;
+ 
+     // SF and its buffer configs
+     constexpr uint32_t kGranK = 16;
+@@ -225,7 +236,11 @@ sm100_nvfp4_mega_moe_impl(
+     // Shared memory sizes
+     // L1 reserves the larger shared-expert output (MXFP8 or BF16).
+     // L2 stages BF16 combine writes in the same storage.
+-    constexpr uint32_t L1_OUT_BLOCK_N = BLOCK_N / 2;
++    constexpr uint32_t L1_OUT_BLOCK_N = kGatedActivation ? BLOCK_N / 2 : BLOCK_N;
++    // ReLU² with BF16 shared experts: a shared output row (BLOCK_N BF16 values) is stored as two 64-column halves, one
++    // in each TMA store stage, so a stage holds half a row; routed rows (L1_OUT_BLOCK_N / 2 bytes) still fit
++    constexpr bool kSharedReLU2BF16 = kSharedBF16 and not kGatedActivation;
++    constexpr uint32_t L1_STAGE_N = kSharedReLU2BF16 ? L1_OUT_BLOCK_N / 2 : L1_OUT_BLOCK_N;
+     constexpr uint32_t AMAX_REDUCTION_WARP_BUFFER_SIZE = STORE_BLOCK_M / 2; // float2
+ 
+     // Pipeline stages are sized for the shared expert's operands (`SHARED_BLOCK_K * sizeof(shared_dtype_t)` bytes per
+@@ -236,7 +251,7 @@ sm100_nvfp4_mega_moe_impl(
+         alignas(kSharedMemoryAlignment) uint32_t expert_token_count[kNumExperts]; \
+         alignas(kSharedMemoryAlignment) uint8_t dispatch_send_buffer[kNumDispatchWarps][kNumBytesPerPull]; \
+         union { \
+-            alignas(kSharedMemoryAlignment) shared_dtype_t l1[kNumEpilogueWarpgroups][kNumTMAStoreStages][STORE_BLOCK_M * L1_OUT_BLOCK_N]; \
++            alignas(kSharedMemoryAlignment) shared_dtype_t l1[kNumEpilogueWarpgroups][kNumTMAStoreStages][STORE_BLOCK_M * L1_STAGE_N]; \
+             alignas(kSharedMemoryAlignment) nv_bfloat16 l2[kNumEpilogueWarpgroups][STORE_BLOCK_M * BLOCK_N]; \
+         } smem_d; \
+         alignas(kSharedMemoryAlignment) a_dtype_t smem_a[kStages_][LOAD_BLOCK_M * SHARED_BLOCK_K]; \
+@@ -828,7 +843,8 @@ sm100_nvfp4_mega_moe_impl(
+                 ptx::fence_async_global();
+             } else if (task_info.block_phase == mega_moe::inference::BlockPhase::SharedLinear2) {
+                 const auto ptr = workspace.get_shared_l2_full_count_ptr(block_idx);
+-                const auto num_expected_blocks = (SHARED_L2_SHAPE_K / BLOCK_N) * 2;
++                // One arrival per shared L1 N block: two per BLOCK_N of L2 K with a gate, one without
++                const auto num_expected_blocks = (SHARED_L2_SHAPE_K / BLOCK_N) * (kGatedActivation ? 2 : 1);
+                 while (ptx::ld_acq(ptr) != num_expected_blocks);
+                 ptx::fence_async_global();
+             }
+@@ -1247,6 +1263,10 @@ sm100_nvfp4_mega_moe_impl(
+                 constexpr uint32_t kNumStoreBlocks = WG_BLOCK_M / STORE_BLOCK_M;
+                 constexpr uint32_t kNumAtoms = WG_BLOCK_M / ATOM_M;
+                 constexpr uint32_t kNumTokenCaches = math::constexpr_ceil_div(WG_BLOCK_M, 32u);
++                // A thread holds 4 L1 channels of 2 tokens: 2 gate/up pairs, or 4 ReLU² values. A warp's 32 L1
++                // channels give one NVFP4 scale block of 16 activation values with a gate, two without
++                constexpr uint32_t kNumValuesPerThread = kGatedActivation ? 2 : 4;
++                constexpr uint32_t kNumSFBlocksPerWarp = kNumValuesPerThread / 2;
+                 const uint32_t wg_start_m = epilogue_wg_idx * WG_BLOCK_M;
+                 const uint32_t num_valid_store_blocks = valid_m <= wg_start_m ? 0u :
+                     cute::min(math::ceil_div(valid_m - wg_start_m, STORE_BLOCK_M), kNumStoreBlocks);
+@@ -1300,6 +1320,13 @@ sm100_nvfp4_mega_moe_impl(
+                             const auto fp32_values = reinterpret_cast<const float2*>(raw_values[i]);
+                             #pragma unroll
+                             for (uint32_t k = 0; k < 2; ++ k) {
++                                if constexpr (not kGatedActivation) {
++                                    // ReLU²: four output channels, one L1 alpha per expert and no clamp
++                                    #pragma unroll
++                                    for (uint32_t g = 0; g < 2; ++ g)
++                                        gate_up[j][k][g] = __float22bfloat162_rn(__fmul2_rn(fp32_values[k * 2 + g], l1_gate_scales));
++                                    continue;
++                                }
+                                 // TRT's row shuffle puts up before gate
+                                 constexpr uint32_t kGateIdx = layout::trtllm::kL1GateIdx<kUseTrtllmWeights>;
+                                 constexpr uint32_t kUpIdx = layout::trtllm::kL1UpIdx<kUseTrtllmWeights>;
+@@ -1336,8 +1363,8 @@ sm100_nvfp4_mega_moe_impl(
+                         break;
+ 
+                     // Iterate all atoms in the store block
+-                    float2 activation_values[kNumAtomsPerStore][2];
+-                    float2 amax_values[kNumAtomsPerStore];
++                    float2 activation_values[kNumAtomsPerStore][kNumValuesPerThread];
++                    float2 amax_values[kNumAtomsPerStore][kNumSFBlocksPerWarp];
+                     #pragma unroll
+                     for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
+                         const uint32_t j = s * kNumAtomsPerStore + i;
+@@ -1345,6 +1372,17 @@ sm100_nvfp4_mega_moe_impl(
+                         // Apply SwiGLU: gate * sigmoid(alpha * gate) * (up + beta)
+                         #pragma unroll
+                         for (uint32_t k = 0; k < 2; ++ k) {
++                            if constexpr (not kGatedActivation) {
++                                // ReLU², the square rounded to BF16
++                                #pragma unroll
++                                for (uint32_t g = 0; g < 2; ++ g) {
++                                    const auto value = ptx::cvt_bf16x2_to_fp32x2(gate_up[j][k][g]);
++                                    const float2 relu = {fmaxf(value.x, 0.0f), fmaxf(value.y, 0.0f)};
++                                    activation_values[i][k * 2 + g] =
++                                        __bfloat1622float2(__float22bfloat162_rn(__fmul2_rn(relu, relu)));
++                                }
++                                continue;
++                            }
+                             const auto bf16_gate = gate_up[j][k][0];
+                             const auto bf16_up = gate_up[j][k][1];
+ 
+@@ -1373,30 +1411,37 @@ sm100_nvfp4_mega_moe_impl(
+                             activation_values[i][k] = __fmul2_rn(gated, up);
+                         }
+ 
+-                        // Amax reduction (thread-level)
+-                        float2 thread_local_amax = {0.f, 0.f};
+                         #pragma unroll
+-                        for (uint32_t k = 0; k < 2; ++ k) {
+-                            thread_local_amax.x = fmaxf(thread_local_amax.x, fabsf(activation_values[i][k].x));
+-                            thread_local_amax.y = fmaxf(thread_local_amax.y, fabsf(activation_values[i][k].y));
+-                        }
++                        for (uint32_t h = 0; h < kNumSFBlocksPerWarp; ++ h) {
++                            // Amax reduction (thread-level)
++                            float2 thread_local_amax = {0.f, 0.f};
++                            #pragma unroll
++                            for (uint32_t k = 0; k < 2; ++ k) {
++                                thread_local_amax.x = fmaxf(thread_local_amax.x, fabsf(activation_values[i][h * 2 + k].x));
++                                thread_local_amax.y = fmaxf(thread_local_amax.y, fabsf(activation_values[i][h * 2 + k].y));
++                            }
+ 
+-                        // Amax reduction (warp-level)
+-                        amax_values[i].x = math::warp_reduce<4, true>(
+-                            thread_local_amax.x, math::ReduceMax<float>());
+-                        amax_values[i].y = math::warp_reduce<4, true>(
+-                            thread_local_amax.y, math::ReduceMax<float>());
++                            // Amax reduction (warp-level)
++                            amax_values[i][h].x = math::warp_reduce<4, true>(
++                                thread_local_amax.x, math::ReduceMax<float>());
++                            amax_values[i][h].y = math::warp_reduce<4, true>(
++                                thread_local_amax.y, math::ReduceMax<float>());
++                        }
+ 
+                         // Reduce amax (warp-pair-level)
+                         if (lane_idx < 4)
+-                            shared_storage.amax_reduction[epilogue_warp_idx][i * (ATOM_M / 2) + lane_idx] = amax_values[i];
++                            shared_storage.amax_reduction[epilogue_warp_idx][i * (ATOM_M / 2) + lane_idx] = amax_values[i][0];
+                         __syncwarp();
+                     }
+ 
+                     // Wait shared memory release from previous TMA store
+                     // And fence `shared_storage.amax_reduction`
++                    // NOTES: a ReLU² BF16 shared store block fills both stages, so it waits for all previous stores
+                     const uint32_t tma_stage_idx = s % kNumTMAStoreStages;
+-                    ptx::tma_store_wait<kNumTMAStoreStages - 1>();
++                    if (kSharedReLU2BF16 and task_info.is_shared())
++                        ptx::tma_store_wait<0>();
++                    else
++                        ptx::tma_store_wait<kNumTMAStoreStages - 1>();
+                     ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
+ 
+                     // Cast to FP8 E4M3 and store into shared memory
+@@ -1416,51 +1461,79 @@ sm100_nvfp4_mega_moe_impl(
+                                 const float q0 = __fmul_rn(a, quant_r1);
+                                 return __fmaf_rn(quant_r1, __fmaf_rn(-quant_d, q0, a), q0);
+                             };
+-                            const __nv_fp8_e4m3 sf_x(fminf(448.0f, fmaxf(0x1p-9f, div_d(amax_values[i].x))));
+-                            const __nv_fp8_e4m3 sf_y(fminf(448.0f, fmaxf(0x1p-9f, div_d(amax_values[i].y))));
+-                            const float2 inv = {1.0f / (static_cast<float>(sf_x) * l2_input_scale),
+-                                                1.0f / (static_cast<float>(sf_y) * l2_input_scale)};
+                             const uint32_t token_base = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M + i * ATOM_M;
+                             const uint32_t row = token_base + (lane_idx % 4) * 2;
+ 
+-                            // Pack adjacent channels, stage a 32B-swizzled tile, then let TMA coalesce its rows into
+-                            // the routed activation ring. Lanes `l` and `l ^ 4` hold adjacent channels of the same two
+-                            // tokens: each sends one value to its partner, then the even-channel lane writes the byte
+-                            // of the first token and the odd-channel lane the byte of the second token.
+-                            if constexpr (kUseTrtllmWeights) {
+-                                layout::trtllm::store_nvfp4_l1_output_atom<ATOM_M, L1_OUT_BLOCK_N / 2>(
+-                                    reinterpret_cast<uint8_t*>(shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx]),
+-                                    i, warp_idx_in_wg, lane_idx,
+-                                    __fmul2_rn(activation_values[i][0], inv), __fmul2_rn(activation_values[i][1], inv));
+-                            } else {
+-                                const bool is_odd_channel = (lane_idx & 4) != 0;
+-                                const uint32_t smem_row = i * ATOM_M + (lane_idx % 4) * 2;
+-                                #pragma unroll
+-                                for (uint32_t k = 0; k < 2; ++ k) {
+-                                    const auto v = __fmul2_rn(activation_values[i][k], inv);
+-                                    const float recv = __shfl_xor_sync(0xffffffff, is_odd_channel ? v.x : v.y, 4);
+-                                    const uint32_t col = warp_idx_in_wg * 8 + k * 4 + lane_idx / 8;
+-                                    auto dst = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx]) +
+-                                        (smem_row + (is_odd_channel ? 1 : 0)) * (L1_OUT_BLOCK_N / 2) + (col ^ ((smem_row & 4) << 2));
+-                                    *dst = __nv_cvt_float2_to_fp4x2(is_odd_channel ? float2{recv, v.y} : float2{v.x, recv},
+-                                                                    __NV_E2M1, cudaRoundNearest);
++                            // One scale block of 16 output channels at a time
++                            #pragma unroll
++                            for (uint32_t h = 0; h < kNumSFBlocksPerWarp; ++ h) {
++                                const __nv_fp8_e4m3 sf_x(fminf(448.0f, fmaxf(0x1p-9f, div_d(amax_values[i][h].x))));
++                                const __nv_fp8_e4m3 sf_y(fminf(448.0f, fmaxf(0x1p-9f, div_d(amax_values[i][h].y))));
++                                const float2 inv = {1.0f / (static_cast<float>(sf_x) * l2_input_scale),
++                                                    1.0f / (static_cast<float>(sf_y) * l2_input_scale)};
++
++                                // Pack adjacent channels, stage a swizzled tile (32B rows with a gate, 64B without),
++                                // then let TMA coalesce its rows into the routed activation ring. Lanes `l` and `l ^ 4`
++                                // hold adjacent channels of the same two tokens: each sends one value to its partner,
++                                // then the even-channel lane writes the byte of the first token and the odd-channel
++                                // lane the byte of the second token.
++                                if constexpr (kUseTrtllmWeights) {
++                                    layout::trtllm::store_nvfp4_l1_output_atom<ATOM_M, L1_OUT_BLOCK_N / 2>(
++                                        reinterpret_cast<uint8_t*>(shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx]),
++                                        i, warp_idx_in_wg, lane_idx,
++                                        __fmul2_rn(activation_values[i][0], inv), __fmul2_rn(activation_values[i][1], inv));
++                                } else {
++                                    const bool is_odd_channel = (lane_idx & 4) != 0;
++                                    const uint32_t smem_row = i * ATOM_M + (lane_idx % 4) * 2;
++                                    const uint32_t swizzle = kGatedActivation ? (smem_row & 4) << 2 : ((smem_row / 2) & 3) << 4;
++                                    #pragma unroll
++                                    for (uint32_t k = 0; k < 2; ++ k) {
++                                        const auto v = __fmul2_rn(activation_values[i][h * 2 + k], inv);
++                                        const float recv = __shfl_xor_sync(0xffffffff, is_odd_channel ? v.x : v.y, 4);
++                                        const uint32_t col = warp_idx_in_wg * (kNumValuesPerThread * 4) + (h * 2 + k) * 4 + lane_idx / 8;
++                                        auto dst = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx]) +
++                                            (smem_row + (is_odd_channel ? 1 : 0)) * (L1_OUT_BLOCK_N / 2) + (col ^ swizzle);
++                                        *dst = __nv_cvt_float2_to_fp4x2(is_odd_channel ? float2{recv, v.y} : float2{v.x, recv},
++                                                                        __NV_E2M1, cudaRoundNearest);
++                                    }
+                                 }
+-                            }
+ 
+-                            // Scale bytes of the two tokens: lanes 0-3 and 4-7 (the amax is identical across lanes
+-                            // with the same `lane_idx % 4`)
+-                            if (lane_idx < 8) {
+-                                const uint32_t sf_k = n_block_idx * 4 + warp_idx_in_wg;
+-                                const uint32_t sf_row = ring_block_idx * SF_BLOCK_M + transform_sf_token_idx_in_block(row);
+-                                auto dst = buffer.l2_sf_buffer.get_base_ptr<uint8_t>() +
+-                                    ((sf_k / 4) * kNumSFRingTokens + sf_row) * 4 + sf_k % 4;
+-                                if (lane_idx < 4)
+-                                    dst[0] = sf_x.__x;
+-                                else
+-                                    dst[16] = sf_y.__x;
++                                // Scale bytes of the two tokens: lanes 0-3 and 4-7 (the amax is identical across lanes
++                                // with the same `lane_idx % 4`)
++                                // NOTES: without a gate every lane stores the byte of lane `lane_idx % 8`, the same
++                                // value to the same address. A lane branch here leaves the warp diverged for the
++                                // shuffles of the next scale block, which costs more than the GEMMs with large M tiles
++                                if (not kGatedActivation or lane_idx < 8) {
++                                    const uint32_t sf_k = (n_block_idx * 4 + warp_idx_in_wg) * kNumSFBlocksPerWarp + h;
++                                    const uint32_t sf_row = ring_block_idx * SF_BLOCK_M + transform_sf_token_idx_in_block(row);
++                                    auto dst = buffer.l2_sf_buffer.get_base_ptr<uint8_t>() +
++                                        ((sf_k / 4) * kNumSFRingTokens + sf_row) * 4 + sf_k % 4;
++                                    if constexpr (not kGatedActivation)
++                                        dst[(lane_idx & 4) ? 16 : 0] = (lane_idx & 4) ? sf_y.__x : sf_x.__x;
++                                    else if (lane_idx < 4)
++                                        dst[0] = sf_x.__x;
++                                    else
++                                        dst[16] = sf_y.__x;
++                                }
+                             }
+                             continue;
+                         }
++                        if constexpr (kSharedReLU2BF16) {
++                            // 128 BF16 channels per token: channels `r + 8q` of warp `w` (`r = lane_idx / 4`) are in
++                            // 16-byte chunk `(w % 2) * 4 + q` of half `w / 2`, a 128B-swizzled row of 64 channels in
++                            // TMA stage `w / 2`. Transposed 8x8 matrix `q` holds the 8 channels of each token; lane `l`
++                            // addresses token `l % 8` of matrix `l / 8`
++                            const uint32_t row = lane_idx % 8;
++                            const uint32_t col = (warp_idx_in_wg % 2) * 4 + lane_idx / 8;
++                            const auto smem_ptr = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l1[epilogue_wg_idx][warp_idx_in_wg / 2]) +
++                                (i * ATOM_M + row) * (L1_STAGE_N * sizeof(shared_dtype_t)) +
++                                (col ^ row) * kNumBankGroupBytes;
++                            ptx::SM90_U32x4_STSM_T<nv_bfloat162>::copy(
++                                __float22bfloat162_rn(activation_values[i][0]), __float22bfloat162_rn(activation_values[i][1]),
++                                __float22bfloat162_rn(activation_values[i][2]), __float22bfloat162_rn(activation_values[i][3]),
++                                smem_ptr);
++                            continue;
++                        }
+                         if constexpr (kSharedBF16) {
+                             const auto upper = __float22bfloat162_rn(activation_values[i][0]);
+                             const auto lower = __float22bfloat162_rn(activation_values[i][1]);
+@@ -1472,15 +1545,55 @@ sm100_nvfp4_mega_moe_impl(
+                             ptx::SM90_U32x2_STSM_T<__nv_bfloat162>::copy(upper, lower, smem_ptr);
+                             continue;
+                         }
++                        if constexpr (not kGatedActivation) {
++                            // ReLU² MXFP8 shared experts: a warp's 32 channels are one UE8M0 scale group, so no
++                            // warp-pair amax. Each 16-channel chunk `h` (values `2h` and `2h + 1`) is one 8x16-byte
++                            // transposed store into a 128-byte token row with the 128B TMA swizzle
++                            DG_STATIC_ASSERT(L1_OUT_BLOCK_N == 128, "ReLU² MXFP8 shared experts take 128-channel L1 blocks");
++                            const float2 amax = {fmaxf(amax_values[i][0].x, amax_values[i][1].x),
++                                                 fmaxf(amax_values[i][0].y, amax_values[i][1].y)};
++                            const uint2 sf_exp = {math::get_ue8m0_sf_exp(amax.x), math::get_ue8m0_sf_exp(amax.y)};
++                            const float2 sf_inv = {math::get_ue8m0_sf_inv<float>(sf_exp.x),
++                                                   math::get_ue8m0_sf_inv<float>(sf_exp.y)};
++                            #pragma unroll
++                            for (uint32_t h = 0; h < 2; ++ h) {
++                                const float2 upper = __fmul2_rn(activation_values[i][h * 2 + 0], sf_inv);
++                                const float2 lower = __fmul2_rn(activation_values[i][h * 2 + 1], sf_inv);
++                                const auto fp8x4_values = __nv_fp8x4_e4m3(make_float4(upper.x, upper.y, lower.x, lower.y));
++                                const uint32_t row = lane_idx;
++                                const uint32_t col = warp_idx_in_wg * 2 + h;
++                                const auto smem_ptr = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx])
++                                    + i * ATOM_M * L1_OUT_BLOCK_N
++                                    + row * L1_OUT_BLOCK_N
++                                    + (col ^ (row % 8)) * kNumBankGroupBytes;
++                                ptx::SM100_U8x4_STSM_T<__nv_fp8x4_e4m3>::copy(fp8x4_values, smem_ptr);
++                            }
++
++                            // Scale bytes as UE8M0 (MN-major): scale group `n_block_idx * 4 + warp_idx_in_wg`, two
++                            // tokens per lane < 4, as in the gated store below
++                            if (lane_idx < 4) {
++                                const uint32_t mn_stride = kNumSharedSFTokens * sizeof(uint32_t);
++                                const auto sf_base_ptr = buffer.shared_l2_sf_buffer.get_base_ptr<uint8_t>();
++                                const uint32_t token_base_idx = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M + i * ATOM_M;
++                                __builtin_assume(token_base_idx < BLOCK_M);
++                                const auto sf_token_idx = block_idx * SF_BLOCK_M
++                                    + transform_sf_token_idx_in_block(token_base_idx) + (lane_idx * 2) * 4;
++                                const auto sf_addr = n_block_idx * mn_stride + sf_token_idx * static_cast<uint32_t>(sizeof(uint32_t)) + warp_idx_in_wg;
++                                sf_base_ptr[sf_addr] = static_cast<uint8_t>(sf_exp.x);
++                                sf_base_ptr[sf_addr + 4 * static_cast<uint32_t>(sizeof(uint32_t))] = static_cast<uint8_t>(sf_exp.y);
++                            }
++                            __syncwarp();
++                            continue;
++                        }
+                         // Reduce amax (warp-pair-level)
+                         const float2 wp_amax =
+                             shared_storage.amax_reduction[epilogue_warp_idx ^ 1][i * (ATOM_M / 2) + lane_idx % 4];
+-                        amax_values[i].x = fmaxf(amax_values[i].x, wp_amax.x);
+-                        amax_values[i].y = fmaxf(amax_values[i].y, wp_amax.y);
++                        amax_values[i][0].x = fmaxf(amax_values[i][0].x, wp_amax.x);
++                        amax_values[i][0].y = fmaxf(amax_values[i][0].y, wp_amax.y);
+ 
+                         // Calculate SF
+-                        const uint2 sf_exp = {math::get_ue8m0_sf_exp(amax_values[i].x),
+-                                              math::get_ue8m0_sf_exp(amax_values[i].y)};
++                        const uint2 sf_exp = {math::get_ue8m0_sf_exp(amax_values[i][0].x),
++                                              math::get_ue8m0_sf_exp(amax_values[i][0].y)};
+                         const float2 sf_inv = {math::get_ue8m0_sf_inv<float>(sf_exp.x),
+                                                math::get_ue8m0_sf_inv<float>(sf_exp.y)};
+ 
+@@ -1529,11 +1642,23 @@ sm100_nvfp4_mega_moe_impl(
+                         uint32_t out_n_idx = n_block_idx * L1_OUT_BLOCK_N;
+                         const auto tensor_map_l1_output_ptr = task_info.is_shared() ? &tensor_map_shared_l1_output : &tensor_map_l1_output;
+                         cute::tma_store_fence();
+-                        cute::SM90_TMA_STORE_2D::copy(
+-                            tensor_map_l1_output_ptr,
+-                            shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx],
+-                            out_n_idx,
+-                            m_idx + epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M);
++                        if (kSharedReLU2BF16 and task_info.is_shared()) {
++                            // The two 64-column halves of the BF16 shared output
++                            #pragma unroll
++                            for (uint32_t h = 0; h < kNumTMAStoreStages; ++ h) {
++                                cute::SM90_TMA_STORE_2D::copy(
++                                    tensor_map_l1_output_ptr,
++                                    shared_storage.smem_d.l1[epilogue_wg_idx][h],
++                                    n_block_idx * BLOCK_N + h * (BLOCK_N / 2),
++                                    m_idx + epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M);
++                            }
++                        } else {
++                            cute::SM90_TMA_STORE_2D::copy(
++                                tensor_map_l1_output_ptr,
++                                shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx],
++                                out_n_idx,
++                                m_idx + epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M);
++                        }
+                         cute::tma_store_arrive();
+                     }
+                     __syncwarp();
+@@ -1569,6 +1694,20 @@ sm100_nvfp4_mega_moe_impl(
+                 DG_STATIC_ASSERT(STORE_BLOCK_M % 8 == 0, "Invalid store M");
+                 constexpr uint32_t kNumRowsPerWarp = STORE_BLOCK_M / 8;
+ 
++                // Per-expert norm scales of this lane's 8 output columns (the same for every row it writes)
++                // NOTES: the shared experts' scales are the row after the local experts
++                float2 norm_scales[4];
++                if constexpr (kPerExpertNormScales) {
++                    const uint32_t scale_row_idx = task_info.is_shared() ? kNumExpertsPerRank : task_info.local_expert_idx;
++                    const auto scales_ptr = reinterpret_cast<const float4*>(
++                        post_expert_norm_gamma + static_cast<uint64_t>(scale_row_idx) * kHidden + n_idx + (lane_idx % 16) * 8);
++                    const auto lo = __ldg(scales_ptr), hi = __ldg(scales_ptr + 1);
++                    norm_scales[0] = make_float2(lo.x, lo.y);
++                    norm_scales[1] = make_float2(lo.z, lo.w);
++                    norm_scales[2] = make_float2(hi.x, hi.y);
++                    norm_scales[3] = make_float2(hi.z, hi.w);
++                }
++
+                 // L2 BF16 epilogue: write GEMM output to remote combine buffer via NVLink
+                 #pragma unroll
+                 for (uint32_t s = 0; s < WG_BLOCK_M / STORE_BLOCK_M; ++ s) {
+@@ -1661,7 +1800,16 @@ sm100_nvfp4_mega_moe_impl(
+                             (lane_idx % 16 / 8) * STORE_BLOCK_M * kSwizzleCDMode +
+                             row_in_store * kSwizzleCDMode +
+                             (bank_group_idx ^ row_in_atom) * kNumBankGroupBytes;
+-                        const auto packed = ptx::ld_shared(reinterpret_cast<float4*>(smem_ptr));
++                        auto packed = ptx::ld_shared(reinterpret_cast<float4*>(smem_ptr));
++
++                        // Per-expert norm: the squared-norm partial of the unscaled row, then send `bf16(y * scale)`;
++                        // the combine applies `rsqrt(sum / kHidden + eps) * weight`
++                        if constexpr (kPerExpertNormScales) {
++                            const float partial = epilogue::post_expert_norm::scale_and_get_partial_sum_sq(packed, norm_scales);
++                            epilogue::post_expert_norm::store_partial_sum_sq(
++                                partial, buffer.combine_norm_buffer, dst_topk_idx, dst_token_idx, n_idx,
++                                sym_buffer, dst_rank_idx, lane_idx);
++                        }
+ 
+                         // Write into remote
+                         const auto dst_token = buffer.combine_token_buffer.get_rank_buffer(dst_topk_idx)
+@@ -1673,7 +1821,7 @@ sm100_nvfp4_mega_moe_impl(
+ 
+                         // Post-expert norm: the row's squared-norm partial of these 128 columns, published with the rows
+                         // by the epilogue grid sync and the `combine_ready_count` release below
+-                        if constexpr (kWithPostExpertNorm) {
++                        if constexpr (kWithPostExpertNorm and not kPerExpertNormScales) {
+                             epilogue::post_expert_norm::store_partial(
+                                 packed, post_expert_norm_gamma + n_idx + (lane_idx % 16) * 8,
+                                 buffer.combine_norm_buffer, dst_topk_idx, dst_token_idx, n_idx,
+@@ -1769,12 +1917,14 @@ sm100_nvfp4_mega_moe_impl(
+                              [&]() { printf("DeepGEMM combine peers timeout: rank=%u, token=%u\n", sym_buffer.rank_idx, token_idx); });
+             ptx::fence_async_global();
+ 
+-            // Post-expert norm: lane `i` scales slot `i` by `rsqrt(mean((x * gamma) ^ 2) + eps) * topk_weight`
++            // Post-expert norm: lane `i` scales slot `i` by `rsqrt(mean((x * gamma) ^ 2) + eps) * topk_weight`, or with
++            // per-expert scales by `rsqrt(mean(x ^ 2) + eps) * topk_weight` (the shared slot too, with unit weight)
+             float stored_slot_scale = stored_topk_weight;
+             if constexpr (kWithPostExpertNorm) {
+                 // Order every lane's partial loads after the readiness acquires
+                 __syncwarp();
+-                stored_slot_scale = epilogue::post_expert_norm::get_slot_scales<kHidden, kNumTopk>(
++                constexpr uint32_t kNumNormSlots = kNumTopk + (kPerExpertNormScales and kHasShared ? 1u : 0u);
++                stored_slot_scale = epilogue::post_expert_norm::get_slot_scales<kHidden, kNumNormSlots>(
+                     buffer.combine_norm_buffer, token_idx, total_mask, stored_topk_weight, post_expert_norm_eps, lane_idx);
+             }
+ 
+@@ -1838,7 +1988,7 @@ sm100_nvfp4_mega_moe_impl(
+                 #pragma unroll
+                 for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l) {
+                     auto value = reduced[j * kNumElemsPerUint4 + l];
+-                    if constexpr (kWithPostExpertNorm)
++                    if constexpr (kWithPostExpertNorm and not kPerExpertNormScales)
+                         value = epilogue::post_expert_norm::apply_gamma(value, post_expert_norm_gamma + hidden_idx + l * 2);
+                     casted_bf16[l] = __float22bfloat162_rn(value);
+                 }
+diff --git a/deep_gemm/include/deep_gemm/layout/nvfp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/layout/nvfp4_mega_moe.cuh
+index 68a1c45..70c0082 100644
+--- a/deep_gemm/include/deep_gemm/layout/nvfp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/layout/nvfp4_mega_moe.cuh
+@@ -132,9 +132,10 @@ struct NVFP4MegaMoEBuffer {
+             x_scales_layout, 1, num_ring_tokens,
+             input_x_scales_buffer.get_end_ptr());
+ 
+-        // Optional post-expert norm partials
++        // Optional post-expert norm partials, with a slot for the shared experts when they are normalized too
+         combine_norm_buffer = Buffer(
+-            Data(with_post_expert_norm ? hidden / 128 * sizeof(float) : 0, false), num_topk, num_max_tokens_per_rank,
++            Data(with_post_expert_norm ? hidden / 128 * sizeof(float) : 0, false),
++            num_topk + (with_post_expert_norm and num_shared_experts > 0 ? 1 : 0), num_max_tokens_per_rank,
+             l1_x_scales_buffer.get_end_ptr());
+     }
+ 
+diff --git a/deep_gemm/mega_moe/nvfp4.py b/deep_gemm/mega_moe/nvfp4.py
+index d48c94a..e3b6473 100644
+--- a/deep_gemm/mega_moe/nvfp4.py
++++ b/deep_gemm/mega_moe/nvfp4.py
+@@ -11,11 +11,17 @@ from .symmetric_buffer import SymmetricBuffer
+ from .trtllm import validate_weight_layout
+ 
+ 
++# `relu2` has no gate: L1 weights are `[E, intermediate_hidden, hidden]`, not `[E, 2 * intermediate_hidden, hidden]`
++_ACTIVATIONS = ('swiglu', 'swiglustep', 'relu2')
++
++
+ class NVFP4SymmBuffer(SymmetricBuffer):
+     """NVFP4 MegaMoE tensor views over shared symmetric storage.
+ 
+     The layout starts with the same workspace as ``MegaMoEInferenceSymmetricBuffer``, so either can be created
+     with ``base=`` the other to share one allocation (callers must finish earlier uses before reusing it).
++    ``activation`` sizes the ring: ``relu2`` has half the L1 width of the gated activations, and holds more live blocks.
++    ``with_post_expert_norm`` reserves the partial sums of the per-expert norm (``post_expert_norm_scales``).
+     """
+ 
+     def __init__(self, group: dist.ProcessGroup,
+@@ -24,7 +30,10 @@ class NVFP4SymmBuffer(SymmetricBuffer):
+                  hidden: int, intermediate_hidden: int,
+                  num_shared_experts: int = 0,
+                  base: Optional[SymmetricBuffer] = None,
+-                 shared_dtype: torch.dtype = torch.float8_e4m3fn):
++                 shared_dtype: torch.dtype = torch.float8_e4m3fn,
++                 activation: str = 'swiglu',
++                 with_post_expert_norm: bool = False):
++        assert activation in _ACTIVATIONS, f'Unsupported activation: {activation}'
+         # Align token count
+         num_max_tokens_per_rank = align(num_max_tokens_per_rank, _C.get_token_alignment_for_nvfp4_mega_moe())
+ 
+@@ -36,7 +45,8 @@ class NVFP4SymmBuffer(SymmetricBuffer):
+         self.intermediate_hidden = intermediate_hidden
+         self.num_shared_experts = num_shared_experts
+         self.mma_type = 'nvfp4'
+-        self.activation = 'swiglu'
++        self.activation = activation
++        self.with_post_expert_norm = with_post_expert_norm
+         self.shared_dtype = shared_dtype
+         assert self.shared_dtype in (torch.bfloat16, torch.float8_e4m3fn)
+ 
+@@ -45,7 +55,8 @@ class NVFP4SymmBuffer(SymmetricBuffer):
+             group.size(), num_experts,
+             num_max_tokens_per_rank, num_topk,
+             hidden, intermediate_hidden,
+-            num_shared_experts, self.shared_dtype == torch.bfloat16
++            num_shared_experts, self.shared_dtype == torch.bfloat16,
++            activation != 'relu2', with_post_expert_norm
+         )
+         super().__init__(group, num_bytes, base=base)
+ 
+@@ -83,7 +94,9 @@ def nvfp4_mega_moe(y: torch.Tensor,
+                   l2_alpha: Optional[torch.Tensor] = None,
+                   l2_activation_scale: float = 1.0,
+                   use_x_scales: bool = False,
+-                  activation: str = 'swiglu'):
++                  activation: str = 'swiglu',
++                  post_expert_norm_scales: Optional[torch.Tensor] = None,
++                  post_expert_norm_eps: float = 0.0):
+     """Fused NVFP4 routed experts and MXFP8 or BF16 shared experts (SM100/SM103).
+ 
+     Routed inputs/weights are packed E2M1 with one E4M3 scale per 16 values;
+@@ -100,6 +113,10 @@ def nvfp4_mega_moe(y: torch.Tensor,
+     when quantizing routed SwiGLU outputs; include it in ``l2_alpha``.
+     ``activation='swiglustep'`` clips the gate after SiLU and supports routed
+     experts only, with alpha=1 and beta=0. The default clips before SiLU.
++    ``activation='relu2'`` computes ``relu(x) ** 2`` on ungated L1 weights (``[E, intermediate_hidden, hidden]``,
++    from ``transform_weights_for_mega_moe(..., activation='relu2')``), the square rounded to BF16. Its shared
++    experts (MXFP8 or BF16) have L1 weights ``[shared_intermediate_hidden, hidden]``. It takes no clamp, alpha or
++    beta, and needs a buffer created with ``activation='relu2'``.
+     Defaults use unit global scales. The routed L2 input is the unweighted
+     SwiGLU output, so calibrate ``l2_activation_scale`` on it (as for a
+     checkpoint's down-projection input scale). Combine multiplies each routed
+@@ -108,12 +125,21 @@ def nvfp4_mega_moe(y: torch.Tensor,
+     With ``use_x_scales``, ``sym_buffer.x_scales`` holds one FP32 dequantization
+     scale per routed input token; it multiplies that token's L1 accumulator
+     together with ``l1_alpha``, before BF16 rounding and the activation.
++    ``post_expert_norm_scales`` (FP32, ``[num_local_experts + (1 if shared experts), hidden]``) applies an RMS norm
++    to each expert's BF16 output before the top-k weighted sum: ``rms_norm(out, eps) * scales[e]``. The last row
++    scales the sum of the shared experts. It needs a buffer created with ``with_post_expert_norm=True``.
+     """
+-    assert activation in ('swiglu', 'swiglustep'), f'Unsupported activation: {activation}'
+-    if activation == 'swiglustep':
+-        assert activation_alpha == 1.0 and activation_beta == 0.0
+-        assert sym_buffer.num_shared_experts == 0, 'swiglustep supports routed experts only'
++    assert activation in _ACTIVATIONS, f'Unsupported activation: {activation}'
+     assert isinstance(sym_buffer, NVFP4SymmBuffer), 'NVFP4 requires NVFP4SymmBuffer'
++    if activation in ('swiglustep', 'relu2'):
++        assert activation_alpha == 1.0 and activation_beta == 0.0
++    if activation == 'swiglustep':
++        assert sym_buffer.num_shared_experts == 0, f'{activation} supports routed experts only'
++    assert (post_expert_norm_scales is not None) == sym_buffer.with_post_expert_norm, \
++        'Pass post_expert_norm_scales exactly when the buffer was created with with_post_expert_norm=True'
++    assert (activation == 'relu2') == (sym_buffer.activation == 'relu2'), \
++        f'The buffer was sized for `{sym_buffer.activation}`, not `{activation}`'
++    assert activation != 'relu2' or activation_clamp is None, 'relu2 takes no activation clamp'
+     assert (shared_l1_weights is not None) == (sym_buffer.num_shared_experts > 0)
+     assert (shared_l2_weights is not None) == (sym_buffer.num_shared_experts > 0)
+     if isinstance(shared_l1_weights, torch.Tensor):
+@@ -136,7 +162,8 @@ def nvfp4_mega_moe(y: torch.Tensor,
+         sym_buffer.num_experts, sym_buffer.num_topk,
+         activation_clamp, fast_math,
+         activation_alpha, activation_beta,
+-        l1_alpha, l2_alpha, l2_activation_scale, use_x_scales, activation
++        l1_alpha, l2_alpha, l2_activation_scale, use_x_scales, activation,
++        post_expert_norm_scales, post_expert_norm_eps
+     )
+ 
+ 
+diff --git a/deep_gemm/utils/nvfp4.py b/deep_gemm/utils/nvfp4.py
+index ee9e544..2984c67 100644
+--- a/deep_gemm/utils/nvfp4.py
++++ b/deep_gemm/utils/nvfp4.py
+@@ -6,19 +6,26 @@ import torch
+ from .math import _quantize_to_fp4_e2m1, cast_back_from_fp4
+ 
+ 
+-def per_token_cast_to_nvfp4(x: torch.Tensor, global_scale: float = 1.0) -> Tuple[torch.Tensor, torch.Tensor]:
++def per_token_cast_to_nvfp4(x: torch.Tensor, global_scale: float = 1.0,
++                            multiply_by_reciprocal: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
+     """Reference NVFP4 quantizer: packed E2M1 and packed per-16 E4M3 scale bytes.
+ 
+     ``x ~= dequantize(packed) * block_scale * global_scale``. The caller chooses
+     the positive tensor-wide dequantization scale (typically tensor amax/2688).
+     This PyTorch helper is intended for preparation/testing, not timed inference.
++    ``multiply_by_reciprocal`` scales each value with the FP32 reciprocal of its
++    block scale, as the MegaMoE kernel's intermediate quantizer does, instead of
++    dividing by it. The two differ on E2M1 ties, which values with few mantissa
++    bits (BF16 squares) hit often.
+     """
+     assert x.dim() == 2 and x.size(1) % 64 == 0
+     assert global_scale > 0 and global_scale < float('inf')
+     m, n = x.shape
+     blocks = x.float().reshape(m, n // 16, 16)
+     sf = (blocks.abs().amax(-1) / (6.0 * global_scale)).clamp(2 ** -9, 448).to(torch.float8_e4m3fn)
+-    codes = _quantize_to_fp4_e2m1(blocks / (sf.float().unsqueeze(-1) * global_scale)).reshape(m, n // 2, 2)
++    divisors = sf.float().unsqueeze(-1) * global_scale
++    scaled = blocks * (1.0 / divisors) if multiply_by_reciprocal else blocks / divisors
++    codes = _quantize_to_fp4_e2m1(scaled).reshape(m, n // 2, 2)
+     packed = (codes[..., 0] & 15) | ((codes[..., 1] & 15) << 4)
+     return packed.contiguous(), sf.view(torch.int32).contiguous()
+ 
+diff --git a/tests/test_nvfp4_mega_moe.py b/tests/test_nvfp4_mega_moe.py
+index 83d2e6d..7003d2d 100644
+--- a/tests/test_nvfp4_mega_moe.py
++++ b/tests/test_nvfp4_mega_moe.py
+@@ -2,7 +2,7 @@
+ laid out as `test_mega_moe_inference.py`.
+ 
+ - `--mma-type nvfp4`: `nvfp4_mega_moe` on `NVFP4SymmBuffer`, with MXFP8 or BF16 shared experts, per-expert alphas, an
+-  L2 activation scale and per-token input scales.
++  L2 activation scale, per-token input scales and the post-expert norm with one scale row per expert.
+ - `--mma-type fp4xfp4`: `fp4_fp4_mega_moe` on `SymmBuffer(mma_type='fp4xfp4')`, with per-expert gate/up alphas,
+   per-expert L2 input scales, BF16 shared experts, the post-expert norm and TRT-LLM weights prepared by FlashInfer.
+ 
+@@ -49,6 +49,9 @@ def _cast_to_mxfp8(x: torch.Tensor) -> Tuple[Tuple[torch.Tensor, torch.Tensor],
+ 
+ 
+ def _apply_activation(l1_y: torch.Tensor, args: argparse.Namespace) -> torch.Tensor:
++    if args.activation == 'relu2':
++        # No gate: BF16 `relu(x) ** 2`
++        return l1_y.bfloat16().relu().square().float()
+     # SwiGLU clamps the gate before SiLU, SwiGLU-step the SiLU output (with alpha 1 and beta 0)
+     gate, up = l1_y.chunk(2, dim=-1)
+     is_step = args.activation == 'swiglustep'
+@@ -60,14 +63,22 @@ def _apply_activation(l1_y: torch.Tensor, args: argparse.Namespace) -> torch.Ten
+     return gated * (up + args.activation_beta)
+ 
+ 
+-def _routed_expert(x: torch.Tensor, l1_weights: torch.Tensor, l2_weights: torch.Tensor,
++def _per_expert_norm(y: torch.Tensor, scales: torch.Tensor, eps: float) -> torch.Tensor:
++    # Ergo's `rms_norm(y) * scale[e]`, with the kernel's rounding: it sends `bf16(y * scale)` and applies the RMS of
++    # the unscaled BF16 row in the combine
++    return (y * scales).bfloat16().float() * torch.rsqrt(y.square().mean(dim=-1, keepdim=True) + eps)
++
++
++def _routed_expert(x: torch.Tensor, x_scales: torch.Tensor, l1_weights: torch.Tensor, l2_weights: torch.Tensor,
+                    l1_alphas: torch.Tensor, l2_input_scale: float, l2_alpha: float,
+                    args: argparse.Namespace) -> torch.Tensor:
+-    # BF16 gate/up after their alphas, the activation requantized into NVFP4 with the L2 input scale, and a BF16 output
+-    # after the L2 alpha (which includes that scale)
++    # BF16 gate/up after the product of their token's input scale and their alpha (the kernel scales the accumulator,
++    # not the input), the activation requantized into NVFP4 with the L2 input scale (as the kernel does it, with the
++    # reciprocal of each block scale), and a BF16 output after the L2 alpha (which includes that scale)
+     l1_y = x @ l1_weights.T
+-    l1_y = (l1_y * l1_alphas.repeat_interleave(l1_y.size(1) // 2)).bfloat16().float()
+-    l2_x = cast_back_from_nvfp4(*per_token_cast_to_nvfp4(_apply_activation(l1_y, args), l2_input_scale))
++    l1_y = (l1_y * (x_scales[:, None] * l1_alphas.repeat_interleave(l1_y.size(1) // 2))).bfloat16().float()
++    l2_x = cast_back_from_nvfp4(*per_token_cast_to_nvfp4(
++        _apply_activation(l1_y, args), l2_input_scale, multiply_by_reciprocal=True))
+     return ((l2_x @ l2_weights.T) * l2_alpha).bfloat16()
+ 
+ 
+@@ -128,17 +139,30 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
+     use_trtllm_weights = args.weight_layout == 'trtllm'
+     is_mxfp8_shared = is_nvfp4 and args.shared_dtype == 'mxfp8'
+     assert is_nvfp4 or not args.x_scales, 'Per-token input scales are `nvfp4_mega_moe` only'
+-    assert not is_nvfp4 or not (args.post_expert_norm or use_trtllm_weights), \
+-        'The post-expert norm and TRT-LLM weights are `fp4_fp4_mega_moe` only'
++    assert not is_nvfp4 or not use_trtllm_weights, 'TRT-LLM weights are `fp4_fp4_mega_moe` only'
+     assert is_nvfp4 or (args.activation == 'swiglu' and args.activation_alpha == 1.0 and args.activation_beta == 0.0), \
+         '`fp4_fp4_mega_moe` runs SwiGLU without alpha and beta'
+-    assert args.activation == 'swiglu' or (num_shared_experts == 0 and args.activation_alpha == 1.0 and args.activation_beta == 0.0)
+-    assert not args.post_expert_norm or num_shared_experts == 0, 'The post-expert norm takes no shared experts'
++    is_relu2 = args.activation == 'relu2'
++    assert args.activation == 'swiglu' or (args.activation_alpha == 1.0 and args.activation_beta == 0.0)
++    # SwiGLU-step takes no shared experts
++    assert num_shared_experts == 0 or args.activation != 'swiglustep'
++    # ReLU² has no gate (L1 weights of `intermediate_hidden` rows) and takes no clamp
++    l1_n_factor = 1 if is_relu2 else 2
++    activation_clamp = None if is_relu2 else args.activation_clamp
++    assert is_nvfp4 or not args.post_expert_norm or num_shared_experts == 0, \
++        'The post-expert norm of `fp4_fp4_mega_moe` takes no shared experts'
+     assert not use_trtllm_weights or (args.post_expert_norm and hidden % 256 == 0), \
+         'TRT-LLM weights require the post-expert norm and hidden sizes divisible by 256'
+-    # The same gain on every rank, as a model weight
++    # The same norm weights on every rank, as model weights: one gain (FP4 x FP4), or one scale row per expert and
++    # one for the shared experts (NVFP4), of which each rank passes its own experts' rows and the shared row
++    norm_generator = torch.Generator(device='cuda').manual_seed(0)
+     post_expert_norm_gamma = 1.0 + 0.1 * torch.randn(
+-        (hidden, ), dtype=torch.float, device='cuda', generator=torch.Generator(device='cuda').manual_seed(0))
++        (hidden, ), dtype=torch.float, device='cuda', generator=norm_generator)
++    all_post_expert_norm_scales = 1.0 + 0.1 * torch.randn(
++        (num_experts + 1, hidden), dtype=torch.float, device='cuda', generator=norm_generator)
++    post_expert_norm_scales = torch.cat((
++        all_post_expert_norm_scales[rank_idx * num_experts_per_rank:(rank_idx + 1) * num_experts_per_rank],
++        all_post_expert_norm_scales[num_experts:] if num_shared_experts > 0 else all_post_expert_norm_scales[:0]))
+     post_expert_norm_eps = 1e-6
+ 
+     # Allocate symmetric memory
+@@ -148,7 +172,9 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
+             num_max_tokens_per_rank, num_topk,
+             hidden, intermediate_hidden,
+             num_shared_experts=num_shared_experts,
+-            shared_dtype=torch.float8_e4m3fn if is_mxfp8_shared else torch.bfloat16)
++            shared_dtype=torch.float8_e4m3fn if is_mxfp8_shared else torch.bfloat16,
++            activation=args.activation,
++            with_post_expert_norm=bool(args.post_expert_norm))
+         block_m = deep_gemm.get_block_m_for_nvfp4_mega_moe(
+             num_ranks, num_experts, buffer.num_max_tokens_per_rank, num_tokens, num_topk)
+     else:
+@@ -181,7 +207,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
+         x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
+         # Weights scaled to unit-variance outputs
+         l1_weights, ref_l1_weights = _cast_weights_to_nvfp4(torch.randn(
+-            (num_experts_per_rank, intermediate_hidden * 2, hidden), dtype=torch.bfloat16, device='cuda') * hidden ** -0.5)
++            (num_experts_per_rank, intermediate_hidden * l1_n_factor, hidden), dtype=torch.bfloat16, device='cuda') * hidden ** -0.5)
+         l2_weights, ref_l2_weights = _cast_weights_to_nvfp4(torch.randn(
+             (num_experts_per_rank, hidden, intermediate_hidden), dtype=torch.bfloat16, device='cuda') * intermediate_hidden ** -0.5)
+         scores = torch.randn((num_tokens, num_experts), dtype=torch.float, device='cuda')
+@@ -202,10 +228,10 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
+             x = (x.float() * torch.logspace(-3, 1, num_tokens, device='cuda')[:, None]).bfloat16()
+             x_scales = x.float().abs().amax(dim=-1).clamp_min(1e-12) / (6 * 448)
+             x_q = per_token_cast_to_nvfp4(x.float() / x_scales[:, None])
+-            ref_x = cast_back_from_nvfp4(*x_q) * x_scales[:, None]
+         else:
+             x_q = per_token_cast_to_nvfp4(x)
+-            ref_x = cast_back_from_nvfp4(*x_q)
++        # The dequantized codes; the reference applies the input scales to the L1 output
++        ref_x = cast_back_from_nvfp4(*x_q)
+ 
+         # Per-expert L1 (gate, up) and L2 alphas; L2 input scales per expert (FP4 x FP4), or one (NVFP4)
+         l1_alphas = torch.rand((num_experts_per_rank, 2), device='cuda') + 0.5 if args.alphas else \
+@@ -219,14 +245,15 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
+         l2_input_scales = torch.rand(num_experts_per_rank, device='cuda') * 0.5 + 0.25 if args.l2_input_scales and not is_nvfp4 else \
+             torch.full((num_experts_per_rank, ), l2_activation_scale, device='cuda')
+ 
+-        transformed_l1_weights, transformed_l2_weights = deep_gemm.transform_weights_for_mega_moe(l1_weights, l2_weights)
++        transformed_l1_weights, transformed_l2_weights = deep_gemm.transform_weights_for_mega_moe(
++            l1_weights, l2_weights, activation=args.activation)
+         if use_trtllm_weights:
+             trtllm_l1_weights, trtllm_l2_weights = _to_trtllm_fp4_weights(l1_weights, l2_weights, hidden, intermediate_hidden)
+ 
+         # Shared experts: MXFP8 from the buffer's own input views, or BF16 (`x_bf16` for FP4 x FP4)
+         if num_shared_experts > 0:
+             shared_weights = [torch.randn((n, k), dtype=torch.bfloat16, device='cuda') * k ** -0.5 for n, k in (
+-                (shared_intermediate_hidden * 2, hidden), (hidden, shared_intermediate_hidden))]
++                (shared_intermediate_hidden * l1_n_factor, hidden), (hidden, shared_intermediate_hidden))]
+             if is_mxfp8_shared:
+                 (shared_x, shared_x_sf), ref_shared_x = _cast_to_mxfp8(x)
+                 shared_l1_x_sf = _to_shared_mega_moe_inference_sf_layout(shared_x_sf, block_m, buffer.shared_l1_acts_sf.shape[0])
+@@ -238,7 +265,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
+                 ref_shared_weights = [w.float() for w in shared_weights]
+             ref_shared_weights = (ref_shared_x.float(), *ref_shared_weights)
+             transformed_shared_l1_weights, transformed_shared_l2_weights = \
+-                deep_gemm.transform_weights_for_mega_moe(*shared_weights)
++                deep_gemm.transform_weights_for_mega_moe(*shared_weights, activation=args.activation)
+         else:
+             ref_shared_weights = transformed_shared_l1_weights = transformed_shared_l2_weights = None
+ 
+@@ -271,14 +298,16 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
+             shared_l2_weights=transformed_shared_l2_weights,
+             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats_fused,
+             activation=args.activation,
+-            activation_clamp=args.activation_clamp,
++            activation_clamp=activation_clamp,
+             fast_math=bool(args.fast_math))
+         if is_nvfp4:
+             # The caller folds the L2 activation scale into the L2 alphas
+             kernel_kwargs.update(
+                 activation_alpha=args.activation_alpha, activation_beta=args.activation_beta,
+                 l1_alpha=l1_alphas[:, 0].contiguous(), l2_alpha=l2_alphas * l2_activation_scale,
+-                l2_activation_scale=l2_activation_scale, use_x_scales=bool(args.x_scales))
++                l2_activation_scale=l2_activation_scale, use_x_scales=bool(args.x_scales),
++                post_expert_norm_scales=post_expert_norm_scales if args.post_expert_norm else None,
++                post_expert_norm_eps=post_expert_norm_eps)
+         else:
+             # The kernel folds the L2 input scales into the L2 alphas
+             kernel_kwargs.update(
+@@ -297,24 +326,32 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
+         num_tokens_per_rank = uneven_all_gather(torch.tensor([num_tokens], device='cuda'), group=group).tolist()
+         begin = sum(num_tokens_per_rank[:rank_idx])
+         all_x = uneven_all_gather(ref_x, group=group)
++        all_x_scales = uneven_all_gather(
++            torch.ones(num_tokens, device='cuda') if x_scales is None else x_scales, group=group)
+         all_topk_idx = uneven_all_gather(topk_idx, group=group)
+         slot_y = torch.zeros((all_topk_idx.size(0), num_topk, hidden), dtype=torch.bfloat16, device='cuda')
+         for i in range(num_experts_per_rank):
+             tokens, slots = torch.where(all_topk_idx == rank_idx * num_experts_per_rank + i)
+             if tokens.numel() > 0:
+                 slot_y[tokens, slots] = _routed_expert(
+-                    all_x[tokens], ref_l1_weights[i], ref_l2_weights[i], l1_alphas[i],
++                    all_x[tokens], all_x_scales[tokens], ref_l1_weights[i], ref_l2_weights[i], l1_alphas[i],
+                     l2_input_scales[i].item(), (l2_alphas[i] * l2_input_scales[i]).item(), args)
+         dist.all_reduce(slot_y, group=group)
+         slot_y = slot_y[begin:begin + num_tokens].float()
+ 
+-        # The combine weights each expert output (normalized first with the post-expert norm) in FP32
+-        if args.post_expert_norm:
++        # The combine weights each expert output (normalized first with the post-expert norm) in FP32: FP4 x FP4
++        # scales by one gain before the RMS, NVFP4 by its expert's row after it (Ergo's per-expert norm)
++        if args.post_expert_norm and not is_nvfp4:
+             scaled = slot_y * post_expert_norm_gamma
+             slot_y = scaled * torch.rsqrt(scaled.square().mean(dim=-1, keepdim=True) + post_expert_norm_eps)
++        elif args.post_expert_norm:
++            slot_y = _per_expert_norm(slot_y, all_post_expert_norm_scales[topk_idx.clamp_min(0)], post_expert_norm_eps)
+         y = (slot_y * topk_weights[..., None]).sum(dim=1)
+         if num_shared_experts > 0:
+-            y += _shared_expert(*ref_shared_weights, is_mxfp8_shared, args).float()
++            shared_y = _shared_expert(*ref_shared_weights, is_mxfp8_shared, args).float()
++            if args.post_expert_norm and is_nvfp4:
++                shared_y = _per_expert_norm(shared_y, all_post_expert_norm_scales[num_experts], post_expert_norm_eps)
++            y += shared_y
+ 
+         # Tokens received by each local expert
+         local_topk_idx = all_topk_idx - rank_idx * num_experts_per_rank
+@@ -324,7 +361,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
+ 
+     dist_print('Config:', once_in_node=True)
+     dist_print(f' > MMA: {args.mma_type} ({"nvfp4_mega_moe" if is_nvfp4 else "fp4_fp4_mega_moe"})', once_in_node=True)
+-    dist_print(f' > Activation: type={args.activation}, limit={args.activation_clamp}, '
++    dist_print(f' > Activation: type={args.activation}, limit={activation_clamp}, '
+                f'alpha={args.activation_alpha}, beta={args.activation_beta}', once_in_node=True)
+     dist_print(f' > Alphas: {bool(args.alphas)}, L2 input scales: {bool(args.l2_input_scales)}, '
+                f'per-token input scales: {bool(args.x_scales)}', once_in_node=True)
+@@ -380,8 +417,8 @@ if __name__ == '__main__':
+     parser.add_argument('--num-shared-experts', type=int, default=0, help='Number of shared experts (use 0 to disable)')
+     parser.add_argument('--shared-dtype', type=str, default='mxfp8', choices=('mxfp8', 'bf16'),
+                         help='NVFP4: shared expert inputs and weights (FP4 x FP4: always BF16)')
+-    parser.add_argument('--activation', type=str, default='swiglu', choices=('swiglu', 'swiglustep'),
+-                        help='Activation: SwiGLU, or SwiGLU with the clamp after SiLU (NVFP4)')
++    parser.add_argument('--activation', type=str, default='swiglu', choices=('swiglu', 'swiglustep', 'relu2'),
++                        help='Activation: SwiGLU, SwiGLU with the clamp after SiLU, or ReLU² without a gate and clamp (NVFP4)')
+     parser.add_argument('--activation-clamp', type=float, default=10, help='Clamp value for activation')
+     parser.add_argument('--activation-alpha', type=float, default=1.0, help='NVFP4 SwiGLU: gate * sigmoid(alpha * gate)')
+     parser.add_argument('--activation-beta', type=float, default=0.0, help='NVFP4 SwiGLU: (up + beta)')
+@@ -396,7 +433,8 @@ if __name__ == '__main__':
+                         help='Quantize the L2 input with a scale: one (NVFP4) or one per expert (FP4 x FP4) (0 or 1)')
+     parser.add_argument('--x-scales', type=int, default=0, choices=(0, 1), help='NVFP4: per-token FP32 input scales (0 or 1)')
+     parser.add_argument('--post-expert-norm', type=int, default=0, choices=(0, 1),
+-                        help='FP4 x FP4: RMS-normalize every expert output before the top-k reduction (0 or 1)')
++                        help='RMS-normalize every expert output before the top-k reduction: with one gain (FP4 x FP4), '
++                             'or with one scale row per expert and the shared experts (NVFP4) (0 or 1)')
+     parser.add_argument('--weight-layout', type=str, default='native', choices=('native', 'trtllm'),
+                         help='FP4 x FP4: weights as `transform_weights_for_mega_moe` or TensorRT-LLM (via FlashInfer) leaves them')
+ 
+-- 
+2.43.0
+

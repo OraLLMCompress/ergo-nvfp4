@@ -1,0 +1,25 @@
+Ergo-Ora-NVFP4
+Copyright 2026 Ora Computing
+
+This repository contains a modified copy of Amazon Ergo, licensed under the Amazon
+Ergo Open-Weights License (see LICENSE.md), including its Acceptable Use Policy.
+
+Base model
+  Amazon-FMR/Ergo (https://huggingface.co/Amazon-FMR/Ergo), revision
+  746d7568105afa62f08e88f7632cef007897e1be, by Amazon.
+
+Changes by Ora Computing
+  - In each MoE layer, feed_forward.up_proj and feed_forward.down_proj (the routed
+    experts) converted from MXFP4 to NVFP4: the E2M1 codes are kept, except in blocks
+    whose scale is more than 17 powers of two below the expert's largest block scale,
+    which are rounded to the smallest E4M3 scale.
+  - feed_forward.up_proj_scale and feed_forward.down_proj_scale: E4M3 scales per block
+    of 16, in place of the E8M0 scales per block of 32.
+  - Added: feed_forward.up_proj_scale_2, feed_forward.down_proj_scale_2 (FP32 global
+    scale per expert) and feed_forward.down_proj_input_scale (FP32 activation scale).
+  - config.json: routed_experts_format added to quantization_config.
+  - model.safetensors.index.json: lists the added tensors.
+  - README.md: replaced by Ora's model card.
+  - Added: NOTICE and assets/ora-logo-extended-white.svg.
+  - Not included: the release's assets/ and .eval_results/ folders.
+  All other files are Amazon's, unchanged.

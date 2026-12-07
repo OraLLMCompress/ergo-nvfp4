@@ -1,0 +1,635 @@
+diff -ru a/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py b/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
+--- a/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
++++ b/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified by Ora Computing (https://github.com/OraLLMCompress/ergo-nvfp4): relu2 and the per-expert norm for NVFP4 experts (MEGA_MOE_NVFP4).
+ """DeepGEMM MegaMoE experts: fused EP dispatch, expert GEMMs and combine.
+ 
+ Each `MEGA_MOE_*` format is one row of the feature matrix. MX weights and
+@@ -201,7 +202,7 @@
+     routed=_NVFP4_WEIGHT,
+     shared=(_MXFP8_WEIGHT, _BF16_WEIGHT),
+     hidden_quant=kNvfp4DynamicToken,
+-    activations=frozenset({"swiglu"}),
++    activations=frozenset({"swiglu", "relu2"}),
+ )
+ MEGA_MOE_BF16 = MegaMoEWeightFormat(
+     name="bf16",
+@@ -413,11 +414,13 @@
+         self.l2_input_scale = l2_input_scale
+         self.post_expert_norm_eps = post_expert_norm_eps
+         if post_expert_norm_eps is not None and (
+-            weight_format.kernel != "fp8_fp4_mega_moe" or weight_format.sm90
++            weight_format.kernel not in ("fp8_fp4_mega_moe", "nvfp4_mega_moe")
++            or weight_format.sm90
+         ):
+             raise NotImplementedError(
+                 "The MegaMoE post-expert norm runs in the SM100 fp8_fp4_mega_moe "
+-                f"kernel only, not with {weight_format.name} experts."
++                f"and nvfp4_mega_moe kernels only, not with {weight_format.name} "
++                "experts."
+             )
+         self._kernel_kwargs = activation.kernel_kwargs()
+         self.eplb_state = EplbLayerState()
+@@ -990,12 +993,20 @@
+                 self.intermediate_size,
+             )
+             if self.weight_format.uses_nvfp4_api:
++                # relu2 and the post-expert norm size the buffer; older
++                # DeepGEMM builds take neither argument.
++                kwargs = {}
++                if not self.activation.is_gated:
++                    kwargs["activation"] = self.activation.name
++                if self.post_expert_norm_eps is not None:
++                    kwargs["with_post_expert_norm"] = True
+                 symm_buffer = deep_gemm.NVFP4SymmBuffer(
+                     *args,
+                     num_shared_experts=self.num_shared_experts,
+                     shared_dtype=torch.float8_e4m3fn
+                     if self.shared_spec is None
+                     else self.shared_spec.dtype,
++                    **kwargs,
+                 )
+             else:
+                 kwargs = (
+diff -ru a/vllm/models/ergo/model.py b/vllm/models/ergo/model.py
+--- a/vllm/models/ergo/model.py
++++ b/vllm/models/ergo/model.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Modified by Ora Computing (https://github.com/OraLLMCompress/ergo-nvfp4): NVFP4 routed experts, the MXFP8 shared expert, Ora's NVFP4 checkpoint and the start checks.
+ """Ergo MoE text model.
+ 
+ The residual stream stays in fp32 and is rounded to the model dtype only at
+@@ -11,9 +12,13 @@
+ and the MoE layers (routed plus fused shared expert) run on the shard.
+ """
+ 
++import functools
++import json
++import os
+ from collections import defaultdict
+ from collections.abc import Iterable, Iterator
+ from contextlib import contextmanager
++from dataclasses import dataclass
+ 
+ import regex as re
+ import torch
+@@ -41,6 +46,7 @@
+ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+     MEGA_MOE_MXFP4,
+     MEGA_MOE_MXFP8,
++    MEGA_MOE_NVFP4,
+     DeepGemmMegaMoEExperts,
+     MegaMoEActivation,
+     MegaMoESharedExpertSpec,
+@@ -79,13 +85,19 @@
+     VocabParallelEmbedding,
+     get_masked_input_and_mask,
+ )
+-from vllm.model_executor.model_loader.weight_utils import default_weight_loader
++from vllm.model_executor.model_loader.weight_utils import (
++    default_weight_loader,
++    download_weights_from_hf,
++)
+ from vllm.model_executor.models.interfaces import (
+     EagleModelMixin,
+     MixtureOfExperts,
+     SupportsEagle3,
+ )
+-from vllm.model_executor.models.utils import sequence_parallel_chunk
++from vllm.model_executor.models.utils import (
++    extract_layer_index,
++    sequence_parallel_chunk,
++)
+ from vllm.models.ergo.ops import (
+     expert_rmsnorm_weighted_sum,
+     qk_norm_rope,
+@@ -103,12 +115,15 @@
+     use_sequence_parallel_residual,
+     write_shard_padding_mask,
+ )
++from vllm.platforms import current_platform
+ from vllm.transformers_utils.configs.ergo import ErgoConfig
+ from vllm.utils.math_utils import cdiv
+ from vllm.utils.torch_utils import direct_register_custom_op
+ 
+ _EXPERT_SLAB_RE = re.compile(r"(.+\.feed_forward\.(up_proj|down_proj))\[(\d+):(\d+)\]")
+-_EXPERT_WHOLE_RE = re.compile(r"(.+\.feed_forward)\.(up_proj|down_proj)(_scale)?$")
++_EXPERT_WHOLE_RE = re.compile(
++    r"(.+\.feed_forward)\.(up_proj|down_proj)(_scale|_scale_2|_input_scale)?$"
++)
+ # Shared-expert checkpoint tensors under `feed_forward.` and their MegaMoE
+ # shard; None is the norm scale.
+ _SHARED_EXPERT_SHARDS = {
+@@ -406,6 +421,251 @@
+     return names
+ 
+ 
++@dataclass(frozen=True)
++class CalibratedRelease:
++    """The release the L2 activation scales were calibrated on: `calibrated_on`
++    of the scales file, with the SHA-256 of each shard."""
++
++    repo: str
++    revision: str
++    shard_sha256: dict[str, str]
++
++
++@dataclass(frozen=True)
++class ErgoMegaMoEVariant:
++    """Ora experiment: the precisions of Ergo's MegaMoE launch, from the
++    environment.
++
++    `VLLM_ERGO_ROUTED_FORMAT`: `mxfp4` (the release's experts) or `nvfp4`
++    (the release's MXFP4 experts converted while they load, see
++    `mxfp4_as_nvfp4`). `VLLM_ERGO_SHARED_DTYPE`: `bf16` (the release) or
++    `mxfp8` (quantized while it loads). `VLLM_ERGO_L2_SCALES`: with `nvfp4`,
++    a JSON file whose `l2_activation_scale` maps each MoE layer index to the
++    global scale of the NVFP4 input of its second product, and whose
++    `calibrated_on` names the release they were calibrated on.
++    """
++
++    routed: str
++    shared_dtype: torch.dtype
++    l2_activation_scales: dict[int, float] | None
++    calibrated_on: CalibratedRelease | None
++
++    @property
++    def is_release(self) -> bool:
++        """Whether the variant runs the release's precisions."""
++        return self.routed == "mxfp4" and self.shared_dtype == torch.bfloat16
++
++
++@functools.cache
++def ergo_mega_moe_variant() -> ErgoMegaMoEVariant:
++    """The variant the environment asks for.
++
++    Raises:
++        ValueError: If a variable holds an unknown value, or `nvfp4` comes
++            without `VLLM_ERGO_L2_SCALES` or the scales file without
++            `calibrated_on`.
++
++    """
++    routed = os.environ.get("VLLM_ERGO_ROUTED_FORMAT", "mxfp4")
++    shared = os.environ.get("VLLM_ERGO_SHARED_DTYPE", "bf16")
++    if routed not in ("mxfp4", "nvfp4") or shared not in ("bf16", "mxfp8"):
++        raise ValueError(
++            f"VLLM_ERGO_ROUTED_FORMAT={routed!r} (mxfp4 or nvfp4) or "
++            f"VLLM_ERGO_SHARED_DTYPE={shared!r} (bf16 or mxfp8) is unknown."
++        )
++    scales = calibrated_on = None
++    if routed == "nvfp4":
++        path = os.environ.get("VLLM_ERGO_L2_SCALES")
++        if not path:
++            raise ValueError("VLLM_ERGO_ROUTED_FORMAT=nvfp4 needs VLLM_ERGO_L2_SCALES.")
++        with open(path) as file:
++            content = json.load(file)
++        scales = {
++            int(layer): float(scale)
++            for layer, scale in content["l2_activation_scale"].items()
++        }
++        try:
++            calibrated_on = CalibratedRelease(**content["calibrated_on"])
++        except (KeyError, TypeError) as error:
++            raise ValueError(
++                f"{path} does not name the release its scales were calibrated "
++                "on (calibrated_on: repo, revision, shard_sha256)."
++            ) from error
++    shared_dtype = torch.float8_e4m3fn if shared == "mxfp8" else torch.bfloat16
++    return ErgoMegaMoEVariant(routed, shared_dtype, scales, calibrated_on)
++
++
++#: The setup Ora's variants are tested on: 8 x B200 in one node, tensor
++#: parallel 8 with expert parallel.
++_TESTED_DEVICE_CAPABILITY = 100
++_TESTED_LAYOUT = {
++    "tensor_parallel_size": 8,
++    "pipeline_parallel_size": 1,
++    "data_parallel_size": 1,
++}
++_RELEASE_PRECISIONS = (
++    "VLLM_ERGO_ROUTED_FORMAT=mxfp4 VLLM_ERGO_SHARED_DTYPE=bf16 PYTHONPATH= "
++    "runs the release's precisions."
++)
++
++
++def check_ergo_variant_setup(vllm_config: VllmConfig) -> None:
++    """Refuse a start of Ora's NVFP4 or MXFP8 variant outside the tested
++    setup: B200 GPUs (SM 10.0) and the layout of `_TESTED_LAYOUT`. The
++    release's precisions are not checked.
++
++    Raises:
++        RuntimeError: If the GPU or the parallel layout is not the tested one.
++
++    """
++    if ergo_mega_moe_variant().is_release:
++        return
++    device_id = torch.accelerator.current_device_index()
++    if not current_platform.is_device_capability(
++        _TESTED_DEVICE_CAPABILITY, device_id=device_id
++    ):
++        raise RuntimeError(
++            "Ora's Ergo NVFP4 variant is tested on B200 GPUs (SM 10.0) only, "
++            f"not on {current_platform.get_device_name(device_id)}. "
++            + _RELEASE_PRECISIONS
++        )
++    parallel = vllm_config.parallel_config
++    layout = {key: getattr(parallel, key) for key in _TESTED_LAYOUT}
++    if layout != _TESTED_LAYOUT:
++        raise RuntimeError(
++            f"Ora's Ergo NVFP4 variant is tested with {_TESTED_LAYOUT} only, "
++            f"not {layout}. " + _RELEASE_PRECISIONS
++        )
++
++
++_SHA256_RE = re.compile(r"[0-9a-f]{64}")
++
++
++def check_release_weights(folder: str, release: CalibratedRelease) -> None:
++    """Refuse release weights other than those the L2 activation scales were
++    calibrated on.
++
++    `folder` holds the release's shards. In the Hugging Face cache each shard
++    is a symlink to `blobs/<sha256>`, so the check reads no weights.
++
++    Raises:
++        RuntimeError: If the shards differ from `release`'s or a shard is
++            outside the Hugging Face cache.
++
++    """
++    found: dict[str, str | None] = {}
++    for name in sorted(os.listdir(folder)):
++        if name.endswith(".safetensors"):
++            path = os.path.join(folder, name)
++            blob = os.path.basename(os.readlink(path)) if os.path.islink(path) else ""
++            found[name] = blob if _SHA256_RE.fullmatch(blob) else None
++    unknown = [name for name, sha256 in found.items() if sha256 is None]
++    if unknown:
++        raise RuntimeError(
++            f"{unknown[0]} in {folder} is not in the Hugging Face cache, so its "
++            "SHA-256 is unknown. Serve the release from the Hugging Face cache, "
++            "or serve Ora's NVFP4 checkpoint."
++        )
++    expected = release.shard_sha256
++    differing = sorted(
++        name for name in found.keys() | expected.keys()
++        if found.get(name) != expected.get(name)
++    )
++    if differing:
++        raise RuntimeError(
++            f"The release shards in {folder} differ from the ones the L2 "
++            f"activation scales were calibrated on (first: {differing[0]}). "
++            f"Serve revision {release.revision} of {release.repo}, or Ora's "
++            "NVFP4 checkpoint."
++        )
++
++
++# E2M1 code at or above each threshold, the rule of `prepare_megamoe` (nearest,
++# ties to the even code).
++_E2M1_GRID = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
++
++
++def mxfp4_as_nvfp4(
++    codes: torch.Tensor, exponents: torch.Tensor
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """One MXFP4 expert tensor in NVFP4.
++
++    `codes` are `[out, in // 2]` packed E2M1 bytes, `exponents` `[out, in //
++    32]` UE8M0 bytes. The codes stay. Each block's power-of-two scale becomes
++    the E4M3 scale of its two blocks of 16, under one power-of-two global
++    scale that puts the largest block scale at 2^8. E4M3 holds the powers of
++    two down to 2^-9: a block more than 17 binades below the largest takes
++    2^-9, and its codes are rounded to that scale.
++
++    Returns:
++        The codes (int8), the E4M3 scales `[out, in // 16]` and the FP32
++        global dequantization scale.
++
++    """
++    exponents = exponents.view(torch.uint8).to(torch.int32)
++    top = int(exponents.max())
++    relative = exponents - top + 8
++    codes = codes.view(torch.uint8)
++    low = relative < -9
++    if bool(low.any()):
++        rows, groups = exponents.shape
++        nibbles = torch.stack((codes & 15, codes >> 4), dim=-1).view(rows, groups, 32)
++        grid = torch.tensor(_E2M1_GRID, device=codes.device)
++        shift = torch.exp2((relative + 9).clamp(max=0).float())
++        magnitude = grid[(nibbles & 7).long()] * shift[..., None]
++        rounded = sum(
++            (magnitude >= edge if even_above else magnitude > edge).to(torch.uint8)
++            for edge, even_above in (
++                (0.25, False),
++                (0.75, True),
++                (1.25, False),
++                (1.75, True),
++                (2.5, False),
++                (3.5, True),
++                (5.0, False),
++            )
++        )
++        rounded = torch.where((nibbles >= 8) & (rounded != 0), rounded | 8, rounded)
++        nibbles = torch.where(low[..., None], rounded, nibbles).view(rows, -1, 2)
++        codes = nibbles[..., 0] | (nibbles[..., 1] << 4)
++    scales = torch.exp2(relative.clamp(min=-9).float()).to(torch.float8_e4m3fn)
++    global_scale = torch.tensor(2.0 ** (top - 127 - 8), dtype=torch.float32)
++    return codes.view(torch.int8), scales.repeat_interleave(2, dim=-1), global_scale
++
++
++# Checkpoint tensor suffix of Ora's NVFP4 checkpoint -> MegaMoE parameter suffix.
++_NVFP4_CHECKPOINT_PARAMS = {
++    "": "weight",
++    "_scale": "weight_scale",
++    "_scale_2": "weight_scale_2",
++    "_input_scale": "input_scale",
++}
++
++
++def _local_logical_experts(experts: "DeepGemmMegaMoEExperts") -> list[int]:
++    return sorted(
++        {
++            p % experts.num_logical_experts
++            for p in range(experts.experts_start_idx, experts.experts_end_idx)
++        }
++    )
++
++
++def _load_nvfp4_expert_param(
++    experts: "DeepGemmMegaMoEExperts",
++    leaf: str,
++    suffix: str,
++    logical: int,
++    value: torch.Tensor,
++) -> None:
++    """Load one NVFP4 parameter (`weight`, `weight_scale`, `weight_scale_2` or
++    `input_scale`) of one logical expert of `up_proj` or `down_proj`."""
++    shard_id, base = ("w1", "w13") if leaf == "up_proj" else ("w2", "w2")
++    param_name = f"{base}_{suffix}"
++    param = getattr(experts, param_name)
++    param.weight_loader(param, value, param_name, shard_id=shard_id, expert_id=logical)
++
++
+ def _non_expert_linear_quant_config(
+     quant_config: QuantizationConfig | None,
+ ) -> QuantizationConfig | None:
+@@ -417,14 +677,33 @@
+     return quant_config
+ 
+ 
++def _checkpoint_routed_experts_format(vllm_config: VllmConfig) -> str:
++    """`routed_experts_format` of the checkpoint's `quantization_config`:
++    `nvfp4` for Ora's NVFP4 checkpoint (`oracomputing/Ergo-Ora-NVFP4`), which
++    stores the experts as `mxfp4_as_nvfp4` converts them; `mxfp4` for the
++    release."""
++    quant = getattr(vllm_config.model_config.hf_config, "quantization_config", None)
++    return (quant or {}).get("routed_experts_format", "mxfp4")
++
++
+ def _resolve_mega_moe_weight_format(
+     vllm_config: VllmConfig, prefix: str
+ ) -> MegaMoEWeightFormat:
+     """Resolve MegaMoE weight format for Ergo: pre-quantized MXFP4 checkpoints
+     run `MEGA_MOE_MXFP4`, pre-quantized MXFP8 checkpoints run `MEGA_MOE_MXFP8`,
+     and BF16 checkpoints require online MXFP8."""
++    nvfp4 = ergo_mega_moe_variant().routed == "nvfp4"
++    if _checkpoint_routed_experts_format(vllm_config) == "nvfp4" and not nvfp4:
++        raise ValueError(
++            "The checkpoint holds NVFP4 routed experts; they need "
++            "VLLM_ERGO_ROUTED_FORMAT=nvfp4."
++        )
+     if isinstance(vllm_config.quant_config, Mxfp4Config):
+-        return MEGA_MOE_MXFP4
++        return MEGA_MOE_NVFP4 if nvfp4 else MEGA_MOE_MXFP4
++    if nvfp4:
++        raise NotImplementedError(
++            "VLLM_ERGO_ROUTED_FORMAT=nvfp4 converts pre-quantized MXFP4 experts."
++        )
+     if isinstance(vllm_config.quant_config, ModelOptMxFp8Config):
+         return MEGA_MOE_MXFP8
+     _check_mega_moe_quantization(vllm_config, prefix)
+@@ -641,7 +920,7 @@
+             activation=MegaMoEActivation("relu2"),
+             weight_format=weight_format,
+             shared_experts=MegaMoESharedExpertSpec(
+-                config.shared_intermediate_size, torch.bfloat16
++                config.shared_intermediate_size, ergo_mega_moe_variant().shared_dtype
+             ),
+             max_num_tokens=max_num_tokens,
+             post_expert_norm_eps=self.eps,
+@@ -957,6 +1236,7 @@
+ 
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+         super().__init__()
++        check_ergo_variant_setup(vllm_config)
+         config: ErgoConfig = vllm_config.model_config.hf_config
+         self.config = config
+         self._is_prequant_experts = isinstance(
+@@ -974,6 +1254,23 @@
+         # may send in separate load_weights calls; each table is reported
+         # loaded once both parts are.
+         self._norm_scale_parts: dict[str, set[str]] = defaultdict(set)
++        # MXFP4 expert codes or scales waiting for their partner tensor
++        # (`_load_mxfp4_as_nvfp4`).
++        self._mxfp4_pending: dict[tuple[str, str], dict[bool, dict]] = {}
++        self._nvfp4_checkpoint = (
++            _checkpoint_routed_experts_format(vllm_config) == "nvfp4"
++        )
++        # The release converted with VLLM_ERGO_L2_SCALES: its shards must be
++        # the ones the scales were calibrated on, checked once they are loaded.
++        variant = ergo_mega_moe_variant()
++        self._calibrated_release: tuple[str, str | None, str | None] | None = None
++        if variant.routed == "nvfp4" and not self._nvfp4_checkpoint:
++            model_config = vllm_config.model_config
++            self._calibrated_release = (
++                model_config.model,
++                model_config.revision,
++                vllm_config.load_config.download_dir,
++            )
+ 
+         moe_ffns = [m for m in self.modules() if isinstance(m, ErgoMoEFeedForward)]
+         self.moe_layers = [m.experts for m in moe_ffns]
+@@ -1079,10 +1376,11 @@
+                 )
+             fused_shared = self._load_fused_shared_expert(name, weight)
+             if fused_shared is not None:
+-                if fused_shared.endswith(".post_expert_norm_scale"):
+-                    norm_scale_parts[fused_shared].add("shared")
+-                else:
+-                    loaded.add(fused_shared)
++                for param_name in fused_shared:
++                    if param_name.endswith(".post_expert_norm_scale"):
++                        norm_scale_parts[param_name].add("shared")
++                    else:
++                        loaded.add(param_name)
+                 continue
+             slab = _EXPERT_SLAB_RE.fullmatch(name)
+             if slab is not None:
+@@ -1099,7 +1397,7 @@
+                     loaded |= self._load_prequant_expert_tensor(
+                         whole.group(1),
+                         whole.group(2),
+-                        whole.group(3) is not None,
++                        whole.group(3) or "",
+                         weight,
+                     )
+                 else:
+@@ -1169,11 +1467,20 @@
+         for name in [n for n, p in norm_scale_parts.items() if len(p) == 2]:
+             del norm_scale_parts[name]
+             loaded.add(name)
++        if self._calibrated_release is not None:
++            model, revision, download_dir = self._calibrated_release
++            folder = model if os.path.isdir(model) else download_weights_from_hf(
++                model, download_dir, ["*.safetensors"], revision
++            )
++            check_release_weights(folder, ergo_mega_moe_variant().calibrated_on)
++            self._calibrated_release = None
+         return loaded
+ 
+-    def _load_fused_shared_expert(self, name: str, weight: torch.Tensor) -> str | None:
++    def _load_fused_shared_expert(
++        self, name: str, weight: torch.Tensor
++    ) -> list[str] | None:
+         """Load a shared-expert tensor into the MegaMoE layer that fuses it;
+-        return the parameter name, or None for any other tensor."""
++        return the parameter names, or None for any other tensor."""
+         layer, sep, leaf = name.partition(".feed_forward.")
+         if not sep or leaf not in _SHARED_EXPERT_SHARDS:
+             return None
+@@ -1184,15 +1491,26 @@
+         assert isinstance(experts, DeepGemmMegaMoEExperts)
+         shard_id = _SHARED_EXPERT_SHARDS[leaf]
+         if shard_id is None:
+-            param_name = "post_expert_norm_scale"
+             param = experts.post_expert_norm_scale
+             param.weight_loader(param, weight, shard_id="shared")
+-        else:
+-            # [in, out] in the checkpoint.
+-            param_name = experts.load_shared_expert_weight(
+-                f"shared_experts.{shard_id}.weight", weight.t().to(torch.bfloat16)
++            return [f"{layer}.feed_forward.experts.post_expert_norm_scale"]
++        # [in, out] in the checkpoint.
++        tensors = {"weight": weight.t().to(torch.bfloat16)}
++        if experts.shared_spec is not None and experts.shared_spec.scale_group_k:
++            # MXFP8 shared expert: quantized here, as `load_mxfp8_expert_slab`
++            # quantizes BF16 routed experts.
++            device = experts.shared_l1_weight.device
++            codes, scales = mxfp8_e4m3_quantize(
++                tensors["weight"].to(device).contiguous()
++            )
++            tensors = {"weight": codes, "weight_scale": scales}
++        return [
++            f"{layer}.feed_forward.experts."
++            + experts.load_shared_expert_weight(
++                f"shared_experts.{shard_id}.{suffix}", tensor
+             ).removeprefix("experts.")
+-        return f"{layer}.feed_forward.experts.{param_name}"
++            for suffix, tensor in tensors.items()
++        ]
+ 
+     def _load_expert_slab(
+         self, feed_forward_name: str, leaf: str, first: int, slab: torch.Tensor
+@@ -1228,20 +1546,97 @@
+             if name.endswith(param_name)
+         }
+ 
+-    def _load_prequant_expert_tensor(
++    def _load_mxfp4_as_nvfp4(
+         self,
+         feed_forward_name: str,
++        experts: DeepGemmMegaMoEExperts,
+         leaf: str,
+         is_scale: bool,
+         tensor: torch.Tensor,
+     ) -> set[str]:
++        """Hold one MXFP4 `[E, out, in // 2]` code or `[E, out, in // 32]`
++        scale tensor until the other one arrives, then load their local
++        experts as NVFP4 (`mxfp4_as_nvfp4`). `down_proj` also takes the
++        layer's L2 activation scale as every expert's `w2_input_scale`."""
++        device = experts.w13_weight.device
++        local_logicals = _local_logical_experts(experts)
++        pending = self._mxfp4_pending.setdefault((feed_forward_name, leaf), {})
++        pending[is_scale] = {
++            logical: tensor[logical].to(device, copy=True) for logical in local_logicals
++        }
++        if len(pending) < 2:
++            return set()
++        del self._mxfp4_pending[(feed_forward_name, leaf)]
++        base = "w13" if leaf == "up_proj" else "w2"
++        suffixes = ["weight", "weight_scale", "weight_scale_2"]
++        if leaf == "down_proj":
++            suffixes.append("input_scale")
++            scales = ergo_mega_moe_variant().l2_activation_scales
++            assert scales is not None
++            l2_scale = torch.tensor(scales[extract_layer_index(feed_forward_name)])
++        for logical in local_logicals:
++            converted = mxfp4_as_nvfp4(pending[False][logical], pending[True][logical])
++            if leaf == "down_proj":
++                converted += (l2_scale,)
++            for suffix, value in zip(suffixes, converted):
++                _load_nvfp4_expert_param(experts, leaf, suffix, logical, value)
++        return {f"{feed_forward_name}.experts.{base}_{suffix}" for suffix in suffixes}
++
++    def _load_nvfp4_expert_tensor(
++        self,
++        feed_forward_name: str,
++        experts: DeepGemmMegaMoEExperts,
++        leaf: str,
++        checkpoint_suffix: str,
++        tensor: torch.Tensor,
++    ) -> set[str]:
++        """Load one tensor of Ora's NVFP4 checkpoint into the local experts:
++        the `[E, out, in // 2]` E2M1 codes, the `_scale` `[E, out, in // 16]`
++        E4M3 scales, the `_scale_2` `[E]` global scales or the layer's
++        `_input_scale` (the L2 activation scale of `down_proj`)."""
++        suffix = _NVFP4_CHECKPOINT_PARAMS[checkpoint_suffix]
++        for logical in _local_logical_experts(experts):
++            if checkpoint_suffix == "_input_scale":
++                value = tensor
++            elif checkpoint_suffix == "":
++                value = tensor[logical].view(torch.int8)
++            else:
++                value = tensor[logical]
++            _load_nvfp4_expert_param(experts, leaf, suffix, logical, value)
++        base = "w13" if leaf == "up_proj" else "w2"
++        return {f"{feed_forward_name}.experts.{base}_{suffix}"}
++
++    def _load_prequant_expert_tensor(
++        self,
++        feed_forward_name: str,
++        leaf: str,
++        checkpoint_suffix: str,
++        tensor: torch.Tensor,
++    ) -> set[str]:
+         """Load a pre-quantized MXFP4 (`[E, out, in//2]`) or MXFP8 (`[E, out, in]`)
+         weight or `[E, out, in//32]` UE8M0 scale tensor into MegaMoE (SM100+) or
+         RoutedExperts (e.g. Marlin W4A16 on H200; `ModelOptMxFp8FusedMoE` does
+         not support EPLB)."""
+         experts = self.get_submodule(f"{feed_forward_name}.experts")
+         shard_id, base = ("w1", "w13") if leaf == "up_proj" else ("w2", "w2")
++        is_scale = checkpoint_suffix == "_scale"
+         param_name = f"{base}_weight_scale" if is_scale else f"{base}_weight"
++        if (
++            isinstance(experts, DeepGemmMegaMoEExperts)
++            and experts.weight_format == MEGA_MOE_NVFP4
++        ):
++            if self._nvfp4_checkpoint:
++                return self._load_nvfp4_expert_tensor(
++                    feed_forward_name, experts, leaf, checkpoint_suffix, tensor
++                )
++            return self._load_mxfp4_as_nvfp4(
++                feed_forward_name, experts, leaf, is_scale, tensor
++            )
++        if checkpoint_suffix not in ("", "_scale"):
++            raise ValueError(
++                f"{feed_forward_name}.{leaf}{checkpoint_suffix} is an NVFP4 "
++                "checkpoint tensor; it needs VLLM_ERGO_ROUTED_FORMAT=nvfp4."
++            )
+         if isinstance(experts, DeepGemmMegaMoEExperts):
+             param = getattr(experts, param_name)
+             local_logicals = {
